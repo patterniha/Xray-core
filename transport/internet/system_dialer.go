@@ -52,7 +52,7 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
 	// dialMode is a ";"-separated list of options, parsed (and validated) before the dial.
 	// An option that needs pre-dial changes would change a copy of sockopt, not sockopt
 	// itself, since every dial of the outbound shares it.
-	var dialOpts []oobDialOption
+	var dialOpts *dialModeOptions
 	if dialMode := sockopt.GetDialMode(); dialMode != "" {
 		opts, err := parseDialMode(dialMode)
 		if err != nil {
@@ -66,16 +66,14 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
 		return conn, err
 	}
 
-	// Apply the oob option for the connection's remote IP family to its first writes
-	// (append a byte + mark urgent, or leave as is for "_"). TCP only; UDP is left as is,
-	// and at most one option matches a given family.
-	if len(dialOpts) > 0 && dest.Network == net.Network_TCP {
+	// Apply the oob and ttl options for the connection's remote IP family to its first
+	// writes, through one final writer. TCP only; UDP is left as is, and at most one oob
+	// and one ttl option match a given family.
+	if dialOpts != nil && dest.Network == net.Network_TCP {
 		ipv6 := addrIsIPv6(conn.RemoteAddr())
-		for _, o := range dialOpts {
-			if o.appliesTo(ipv6) {
-				conn = newOOBConn(conn, o.steps)
-				break
-			}
+		oob, ttl := forFamily(dialOpts.oob, ipv6), forFamily(dialOpts.ttl, ipv6)
+		if len(oob) > 0 || len(ttl) > 0 {
+			conn = newDialModeConn(conn, oob, ttl, ipv6)
 		}
 	}
 	return conn, err
