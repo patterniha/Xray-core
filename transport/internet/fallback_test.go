@@ -55,7 +55,7 @@ func dialFallbackOnce(t *testing.T, passPrimaryAddr bool) net.Destination {
 	var gotDest net.Destination
 	fallback := &fallbackStubConn{readData: []byte("ok")}
 	conn := newFallbackConn(primary, orig, "fallback-out", defaultFallbackBuffer, 0, passPrimaryAddr,
-		func(tag string, dest net.Destination) (net.Conn, error) {
+		func(tag string, dest net.Destination, _ error) (net.Conn, error) {
 			if tag != "fallback-out" {
 				t.Fatalf("unexpected fallback tag %q", tag)
 			}
@@ -102,7 +102,7 @@ func TestFallbackPassPrimaryConnAddressWithoutTCPAddr(t *testing.T) {
 
 	var gotDest net.Destination
 	conn := newFallbackConn(primary, orig, "fallback-out", defaultFallbackBuffer, 0, true,
-		func(tag string, dest net.Destination) (net.Conn, error) {
+		func(tag string, dest net.Destination, _ error) (net.Conn, error) {
 			gotDest = dest
 			return &fallbackStubConn{readData: []byte("ok")}, nil
 		})

@@ -2,6 +2,7 @@ package internet
 
 import (
 	"context"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common/errors"
@@ -216,7 +217,9 @@ func tryDial(ctx context.Context, attempt raceAttempt, ip net.IP, index int, res
 // handshake wins, as recommended in section 6.1 of
 // https://datatracker.ietf.org/doc/draft-ietf-happy-happyeyeballs-v3/.
 // handshake is called once per attempt and must build TLS or REALITY from dest
-// rather than from the address of the connection it is given.
+// rather than from the address of the connection it is given. sockopt.fallback
+// is given the race's target (domain kept) rather than the IP being tried, and
+// its failedDial fallback runs once, when no attempt could connect.
 func DialTCPWithHandshake(ctx context.Context, dest net.Destination, streamSettings *MemoryStreamConfig, handshake func(context.Context, net.Conn) (net.Conn, error)) (net.Conn, error) {
 	dialTCP := func(ctx context.Context, dest net.Destination) (net.Conn, error) {
 		if streamSettings.FinalMask != nil {
@@ -234,10 +237,30 @@ func DialTCPWithHandshake(ctx context.Context, dest net.Destination, streamSetti
 		return conn, nil
 	}
 
-	if ips, port := handshakeRaceIPs(ctx, dest, streamSettings.SocketSettings); ips != nil {
-		return raceDial(ctx, ips, streamSettings.SocketSettings, dest.Address.String(), func(ctx context.Context, ip net.IP) (net.Conn, error) {
-			return handshakeTryDial(ctx, net.TCPDestination(net.IPAddress(ip), port), dialTCP, handshake)
+	if ips, target := handshakeRaceIPs(ctx, dest, streamSettings.SocketSettings); ips != nil {
+		var connected atomic.Bool // some attempt's TCP dial succeeded
+		conn, err := raceDial(ctx, ips, streamSettings.SocketSettings, dest.Address.String(), func(ctx context.Context, ip net.IP) (net.Conn, error) {
+			ipDest := net.TCPDestination(net.IPAddress(ip), target.Port)
+			ctx = context.WithValue(ctx, handshakeRaceKey{}, &handshakeRace{dest: ipDest, target: target})
+			return handshakeTryDial(ctx, ipDest, func(ctx context.Context, dest net.Destination) (net.Conn, error) {
+				conn, err := dialTCP(ctx, dest)
+				if err == nil {
+					connected.Store(true)
+				}
+				return conn, err
+			}, handshake)
 		})
+		fallback := streamSettings.SocketSettings.Fallback
+		if err == nil || connected.Load() || ctx.Err() != nil || fallback == nil || fallback.FailedDialFallbackDialerProxy == "" {
+			return conn, err
+		}
+		// No attempt could connect: take the failedDial fallback once, to the
+		// race's target, as DialSystem does after a TCP race.
+		ctx = context.WithValue(ctx, handshakeRaceKey{}, &handshakeRace{dest: target, target: target, failed: err})
+		if conn, err = dialTCP(ctx, target); err != nil {
+			return nil, errors.New("failed to dial to dest").Base(err)
+		}
+		return handshake(ctx, conn)
 	}
 
 	conn, err := dialTCP(ctx, dest)
@@ -247,20 +270,42 @@ func DialTCPWithHandshake(ctx context.Context, dest net.Destination, streamSetti
 	return handshake(ctx, conn)
 }
 
-// handshakeRaceIPs returns the IPs to race TLS handshakes over, or nil if dest
-// should be dialed as usual. It mirrors the conditions under which DialSystem
-// races TCP connections.
-func handshakeRaceIPs(ctx context.Context, dest net.Destination, sockopt *SocketConfig) ([]net.IP, net.Port) {
+// handshakeRaceKey is the context key of a *handshakeRace.
+type handshakeRaceKey struct{}
+
+// handshakeRace marks the DialSystem call of a TLS handshake race (see
+// DialTCPWithHandshake) that dials dest: sockopt.fallback is given target (the
+// race's destination, domain kept) instead of the IP being tried, and the
+// failedDial fallback is left to the race. failed is set when no attempt could
+// connect, and DialSystem then goes straight to that fallback.
+type handshakeRace struct {
+	dest   net.Destination
+	target net.Destination
+	failed error
+}
+
+// handshakeRaceFor returns the handshake race mark for dialing dest, if any.
+func handshakeRaceFor(ctx context.Context, dest net.Destination) *handshakeRace {
+	if race, ok := ctx.Value(handshakeRaceKey{}).(*handshakeRace); ok && race.dest == dest {
+		return race
+	}
+	return nil
+}
+
+// handshakeRaceIPs returns the IPs to race TLS handshakes over, with the
+// destination they serve, or nil if dest should be dialed as usual. It mirrors
+// the conditions under which DialSystem races TCP connections.
+func handshakeRaceIPs(ctx context.Context, dest net.Destination, sockopt *SocketConfig) ([]net.IP, net.Destination) {
 	if sockopt == nil || sockopt.HappyEyeballs == nil || sockopt.HappyEyeballs.SuccessDefinition != HappyEyeballsConfig_TlsHandshakeComplete ||
 		sockopt.HappyEyeballs.TryDelayMs == 0 || sockopt.HappyEyeballs.MaxConcurrentTry == 0 ||
 		len(sockopt.DialerProxy) > 0 || dest.Network != net.Network_TCP || !sockopt.DomainStrategy.HasStrategy() {
-		return nil, 0
+		return nil, dest
 	}
 	if newDest, err := checkAddressPortStrategy(ctx, dest, sockopt); err == nil && newDest != nil {
 		dest = *newDest
 	}
 	if !dest.Address.Family().IsDomain() {
-		return nil, 0
+		return nil, dest
 	}
 	var src net.Address
 	if outbounds := session.OutboundsFromContext(ctx); len(outbounds) > 0 {
@@ -269,9 +314,9 @@ func handshakeRaceIPs(ctx context.Context, dest net.Destination, sockopt *Socket
 	ips, err := LookupForIP(dest.Address.Domain(), sockopt.DomainStrategy, src)
 	if err != nil || len(ips) < 2 {
 		// DialSystem resolves dest again and handles the error or the single IP.
-		return nil, 0
+		return nil, dest
 	}
-	return ips, dest.Port
+	return ips, dest
 }
 
 // handshakeTryDial makes one attempt of a TLS handshake race to dest, which

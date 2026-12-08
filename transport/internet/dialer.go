@@ -243,6 +243,11 @@ func DialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig
 		return effectiveSystemDialer.Dial(ctx, src, dest, sockopt)
 	}
 
+	race := handshakeRaceFor(ctx, dest)
+	if race != nil && race.failed != nil {
+		return dialSystemFallback(ctx, race.target, sockopt, nil, race.failed)
+	}
+
 	if newDest, err := checkAddressPortStrategy(ctx, dest, sockopt); err == nil && newDest != nil {
 		errors.LogInfo(ctx, "replace destination with "+newDest.String())
 		dest = *newDest
@@ -251,6 +256,9 @@ func DialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig
 	// Preserve the target (domain kept) for sockopt.Fallback, before the IP
 	// resolution below overwrites dest.Address; the fallback outbound resolves it.
 	fallbackDest := dest
+	if race != nil {
+		fallbackDest = race.target
+	}
 
 	if sockopt.DomainStrategy.HasStrategy() && dest.Address.Family().IsDomain() {
 		finalStrategy := sockopt.DomainStrategy
@@ -296,22 +304,10 @@ func DialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig
 	if err == nil {
 		conn = applyResponseFallback(ctx, fallbackDest, sockopt, conn)
 	}
+	if race != nil {
+		return conn, err // the race takes the failedDial fallback once, after every attempt
+	}
 	return dialSystemFallback(ctx, fallbackDest, sockopt, conn, err)
-}
-
-// DialThroughOutbound dials dest through the outbound handler registered under
-// tag, reusing the same redirect machinery as sockopt.DialerProxy. The returned
-// connection relays to dest via that outbound's own protocol/stream settings.
-// Used by freedom's fallback to retry a request through another outbound.
-func DialThroughOutbound(ctx context.Context, dest net.Destination, tag string) (net.Conn, error) {
-	if obm == nil {
-		return nil, errors.New("there is no outbound manager for fallback")
-	}
-	h := obm.GetHandler(tag)
-	if h == nil {
-		return nil, errors.New("there is no outbound handler for fallback: ", tag)
-	}
-	return redirect(ctx, dest, tag, h), nil
 }
 
 // dialThroughFallbackTag reaches dest through the outbound registered under tag,
@@ -326,16 +322,19 @@ func dialThroughFallbackTag(ctx context.Context, dest net.Destination, tag strin
 		return nil, errors.New("there is no outbound handler for sockopt.fallback tag: ", tag).Base(cause)
 	}
 	errors.LogInfo(ctx, "sockopt.fallback: reaching ", dest, " through ", tag, " after: ", cause)
+	// The fallback outbound's own dials are not part of a handshake race.
+	ctx = context.WithValue(ctx, handshakeRaceKey{}, nil)
 	return redirect(ctx, dest, tag, h), nil
 }
 
 // dialSystemFallback applies sockopt.Fallback.FailedDialFallbackDialerProxy. When
 // a direct system dial has failed (the TCP handshake failed, or every Happy
 // Eyeballs attempt did), it reaches dest through that outbound instead of
-// returning the error. With no fallback configured, or on a successful dial, it
-// returns (conn, err) unchanged.
+// returning the error. With no fallback configured, on a successful dial, or
+// when ctx is done (the dial was canceled, so the caller is gone), it returns
+// (conn, err) unchanged.
 func dialSystemFallback(ctx context.Context, dest net.Destination, sockopt *SocketConfig, conn net.Conn, err error) (net.Conn, error) {
-	if err == nil || sockopt == nil || sockopt.Fallback == nil || sockopt.Fallback.FailedDialFallbackDialerProxy == "" {
+	if err == nil || ctx.Err() != nil || sockopt == nil || sockopt.Fallback == nil || sockopt.Fallback.FailedDialFallbackDialerProxy == "" {
 		return conn, err
 	}
 	return dialThroughFallbackTag(ctx, dest, sockopt.Fallback.FailedDialFallbackDialerProxy, err)
