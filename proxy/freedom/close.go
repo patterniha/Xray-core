@@ -21,22 +21,17 @@ const (
 	// closeMaxHeaderBytes caps how far CloseWriter buffers the first write while waiting for the
 	// end of the request headers (CRLFCRLF). Reaching it is treated like the header timeout.
 	closeMaxHeaderBytes = 1 << 16 // 64 KiB
+	// closeMaxMethodLen bounds the request method, so a long run of token bytes with no space is
+	// soon taken as non-HTTP. UPDATEREDIRECTREF, the longest registered method, has 17 bytes.
+	closeMaxMethodLen = 32
 )
 
 var (
 	closeHeaderEnd = []byte("\r\n\r\n")
 	closeCRLF      = []byte("\r\n")
+	closeVersion   = []byte("HTTP/1.") // ends an HTTP/1.x request line, with one more digit
 
 	errClosedByCloseWriter = errors.New("freedom close: connection closed (non-HTTP, header timeout, or no Host)")
-
-	// Lowercased "METHOD " tokens. Only the first write of a connection is inspected; if it does
-	// not start like one of these (e.g. a TLS ClientHello) the "nonHTTP" action decides whether
-	// to pass it through or close the connection.
-	closeHTTPMethods = [][]byte{
-		[]byte("get "), []byte("post "), []byte("put "), []byte("delete "),
-		[]byte("head "), []byte("options "), []byte("patch "), []byte("trace "),
-		[]byte("connect "),
-	}
 )
 
 // CloseWriter rewrites the FIRST HTTP/1.x request written to the target, then passes every later
@@ -238,20 +233,58 @@ func (c *CloseWriter) onTimeout() {
 	}
 }
 
-// closeLooksLikeHTTPRequest reports whether buf could be the beginning of an HTTP/1.x request
-// line: the shorter of buf and some "METHOD " token is a prefix of the other (case-insensitive).
-// "GE" keeps buffering; "POST /..." matches; a TLS record does not.
+// closeLooksLikeHTTPRequest reports whether buf could be the beginning of an HTTP/1.x request:
+// its first line (up to the first CRLF, or all of buf until one arrives) is, or so far starts
+// like, "<method> <request-target> HTTP/1.<digit>". Any method token counts (RFC 9110 §9), so
+// WebDAV's PROPFIND is HTTP too. It answers no as soon as a byte breaks that shape, so a TLS
+// record, a reply ("HTTP/1.1 200"), the HTTP/2 preface ("PRI * HTTP/2.0") or an SMTP or SSH
+// greeting goes to the "nonHTTP" action without waiting; "GE" keeps buffering.
 func closeLooksLikeHTTPRequest(buf []byte) bool {
-	for _, m := range closeHTTPMethods {
-		n := len(buf)
-		if n > len(m) {
-			n = len(m)
-		}
-		if bytes.EqualFold(buf[:n], m[:n]) {
-			return true
-		}
+	line, whole := buf, false
+	if i := bytes.Index(buf, closeCRLF); i >= 0 {
+		line, whole = buf[:i], true
+	} else if n := len(buf); n > 0 && buf[n-1] == '\r' {
+		line, whole = buf[:n-1], true // the line's CRLF has begun, so the line must be complete
 	}
-	return false
+
+	// method SP
+	i := 0
+	for i < len(line) && i <= closeMaxMethodLen && closeIsTokenChar(line[i]) {
+		i++
+	}
+	switch {
+	case i > closeMaxMethodLen:
+		return false
+	case i == len(line):
+		return !whole && i > 0
+	case i == 0 || line[i] != ' ':
+		return false
+	}
+
+	// request-target SP
+	j := i + 1
+	for j < len(line) && line[j] > ' ' && line[j] != 0x7f {
+		j++
+	}
+	switch {
+	case j == len(line):
+		return !whole
+	case j == i+1 || line[j] != ' ':
+		return false // an empty request-target, or a control byte in it
+	}
+
+	// HTTP-version: "HTTP/1." and a digit
+	v := line[j+1:]
+	if len(v) <= len(closeVersion) {
+		return !whole && bytes.HasPrefix(closeVersion, v)
+	}
+	d := v[len(closeVersion)]
+	return len(v) == len(closeVersion)+1 && bytes.HasPrefix(v, closeVersion) && '0' <= d && d <= '9'
+}
+
+// closeIsTokenChar reports whether b is a tchar (RFC 9110 §5.6.2), a byte a method is made of.
+func closeIsTokenChar(b byte) bool {
+	return 'a' <= b && b <= 'z' || 'A' <= b && b <= 'Z' || '0' <= b && b <= '9' || strings.IndexByte("!#$%&'*+-.^_`|~", b) >= 0
 }
 
 // closeHeaderName returns the lowercased header name of an already-lowercased header line (the
