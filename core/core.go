@@ -20,7 +20,7 @@ import (
 var (
 	Version_x byte = 26
 	Version_y byte = 12
-	Version_z byte = 1
+	Version_z byte = 8
 )
 
 var (
