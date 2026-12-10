@@ -20,6 +20,12 @@ const dialModeSeparator = ";"
 // urgent (TCP out-of-band) data, using the i-th listed byte for the i-th write, then stop
 // (later writes pass through untouched). Each byte is 0..255: "oob.0" appends 0x00 to the
 // first write only; "oob.0,32,65" appends 0x00, 0x20, 0x41 to the first three writes.
+// Each urgent write after the first waits until the peer has acknowledged everything sent
+// so far (where the OS reports it: Windows 10 1703+, Linux, Android and macOS), so it
+// reaches the peer about a round trip after the previous urgent byte, never before it: the
+// peer keeps one urgent mark, and a newer one that arrives before its program has read up
+// to the older byte leaves that byte in the stream. The fragment pieces of a ClientHello,
+// for example, then go out about a round trip apart.
 //
 // The "ttl" options send each of the first writes with its own IP TTL (the hop limit, for
 // IPv6), using the i-th listed value (1..255) for the i-th write. The TTL goes back to the

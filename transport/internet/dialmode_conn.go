@@ -4,7 +4,10 @@ package internet
 
 import (
 	"context"
+	"os"
+	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
@@ -21,7 +24,8 @@ import (
 //     A peer that handles urgent data drops the extra byte back out of the stream, while
 //     a middlebox that mishandles the urgent pointer desyncs on those segments (e.g. a
 //     TLS ClientHello). A zero-length urgent write still counts: it sends its byte on
-//     its own, ahead of any real data.
+//     its own, ahead of any real data. An urgent write that follows an earlier one first
+//     waits until the peer has acknowledged everything sent so far (see waitAcked).
 //
 // Writes past both lists go straight to the underlying connection.
 type dialModeConn struct {
@@ -31,10 +35,15 @@ type dialModeConn struct {
 	ttl  []dialStep
 	ipv6 bool // the remote IP family, which decides the socket option that holds the TTL
 
-	idx    int
-	n      int    // the number of leading writes that have a step: max(len(oob), len(ttl))
-	defTTL int    // the connection's TTL before the first ttl step; -1 until read
-	sent   uint64 // bytes sent by the leading writes so far (for waitSent)
+	idx        int
+	n          int    // the number of leading writes that have a step: max(len(oob), len(ttl))
+	defTTL     int    // the connection's TTL before the first ttl step; -1 until read
+	sent       uint64 // bytes sent by the leading writes so far (for waitSent and allAcked)
+	urgentSent bool   // a leading write has gone out as urgent data
+
+	// writeDeadline is the write deadline in Unix nanoseconds (0 for none), kept for
+	// waitAcked, which waits outside any socket call.
+	writeDeadline atomic.Int64
 }
 
 func newDialModeConn(conn net.Conn, oob, ttl []dialStep, ipv6 bool) net.Conn {
@@ -73,6 +82,14 @@ func (c *dialModeConn) Write(p []byte) (int, error) {
 			return 0, errors.New("dialMode ttl: the connection has no socket")
 		}
 		return c.Conn.Write(p)
+	}
+
+	if urgent && c.urgentSent {
+		if err := c.waitAcked(raw); err != nil {
+			// Nothing was sent, so a retry (e.g. with a later deadline) gets this write's steps.
+			c.idx = i
+			return 0, err
+		}
 	}
 
 	if setTTL {
@@ -133,6 +150,7 @@ func (c *dialModeConn) writeOOB(raw syscall.RawConn, p []byte, oobByte byte) (in
 		return 0, sendErr
 	}
 	c.sent += uint64(sent)
+	c.urgentSent = true
 	if sent < len(data) {
 		// The kernel marks the last byte it took as urgent, so after a short send that is a
 		// payload byte, which the peer drops from the stream. Sending the rest can't repair
@@ -141,6 +159,48 @@ func (c *dialModeConn) writeOOB(raw syscall.RawConn, p []byte, oobByte byte) (in
 	}
 	// The extra urgent byte is ours, so never report it as the caller's.
 	return len(p), nil
+}
+
+// waitAcked waits, before another urgent write, until the peer has acknowledged everything
+// sent so far. The peer keeps one urgent mark: if a newer urgent byte arrives before the
+// program there has read up to the older one (sent just before it, or lost and not yet
+// retransmitted), the mark moves on and the older byte stays in the stream as data. After the
+// acknowledgment the newer byte arrives about a round trip after the older one, which is
+// enough unless the program is further behind than that.
+//
+// The wait has no time limit of its own. It fails when the write deadline passes or the conn
+// is closed, and it ends at once where the stack can't tell or when the connection is no
+// longer established (the send then reports the error).
+func (c *dialModeConn) waitAcked(raw syscall.RawConn) error {
+	for {
+		acked, err := allAcked(raw, c.sent)
+		if err != nil || acked {
+			return err
+		}
+		if d := c.writeDeadline.Load(); d != 0 && time.Now().UnixNano() >= d {
+			return os.ErrDeadlineExceeded
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// SetDeadline and SetWriteDeadline also bound waitAcked.
+func (c *dialModeConn) SetDeadline(t time.Time) error {
+	c.storeWriteDeadline(t)
+	return c.Conn.SetDeadline(t)
+}
+
+func (c *dialModeConn) SetWriteDeadline(t time.Time) error {
+	c.storeWriteDeadline(t)
+	return c.Conn.SetWriteDeadline(t)
+}
+
+func (c *dialModeConn) storeWriteDeadline(t time.Time) {
+	var d int64
+	if !t.IsZero() {
+		d = t.UnixNano()
+	}
+	c.writeDeadline.Store(d)
 }
 
 // SyscallConn keeps the read side's readv fast path working (buf.NewReader checks for it).
