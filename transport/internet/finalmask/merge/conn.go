@@ -45,6 +45,9 @@ func (c *mergeConn) Write(p []byte) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	if c.closed {
+		return 0, net.ErrClosed
+	}
 	if c.err != nil {
 		return 0, c.err
 	}
@@ -111,6 +114,12 @@ func (c *mergeConn) flushLocked() error {
 }
 
 func (c *mergeConn) Close() error {
+	// Write, the timer flush and the pass-through path all write under c.mu, so a write stuck on
+	// a peer that stopped reading would block Close forever. This deadline cuts such a write after
+	// 30 ms; the final flush below takes far less when the peer isn't stalled, even if a lower mask
+	// writes it in pieces with short pauses. Close needs its own deadline anyway: crypto/tls sets
+	// it to "now" right before closing the conn below it, which would fail that flush.
+	_ = c.Conn.SetWriteDeadline(time.Now().Add(30 * time.Millisecond))
 	c.mu.Lock()
 	c.closed = true
 	c.epoch++
