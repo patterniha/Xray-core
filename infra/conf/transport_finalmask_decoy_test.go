@@ -1,0 +1,76 @@
+package conf
+
+import (
+	"encoding/json"
+	"testing"
+
+	"github.com/xtls/xray-core/transport/internet/finalmask/decoy"
+)
+
+func TestDecoyMaskBuild(t *testing.T) {
+	cases := []struct {
+		json string
+		want *decoy.Config
+	}{
+		{`{"sni":"hcaptcha.com"}`, &decoy.Config{Method: decoy.Method_SNI, Sni: "hcaptcha.com"}},
+		{`{"method":"name","sni":"a.example.com","drop":"auto"}`, &decoy.Config{Method: decoy.Method_NAME, Sni: "a.example.com"}},
+		{`{"method":"record","sni":"example.com","drop":8}`, &decoy.Config{Method: decoy.Method_RECORD, Sni: "example.com", Drop: decoy.Drop_TTL, Ttl: 8}},
+		{`{"method":"hello","sni":"example.com","drop":"ip-options"}`, &decoy.Config{Method: decoy.Method_HELLO, Sni: "example.com", Drop: decoy.Drop_IP_OPTIONS}},
+	}
+	for _, c := range cases {
+		var mask DecoyMask
+		if err := json.Unmarshal([]byte(c.json), &mask); err != nil {
+			t.Fatal(err)
+		}
+		built, err := mask.Build()
+		if err != nil {
+			t.Fatalf("%s: %v", c.json, err)
+		}
+		got := built.(*decoy.Config)
+		if got.Method != c.want.Method || got.Sni != c.want.Sni || got.Drop != c.want.Drop || got.Ttl != c.want.Ttl {
+			t.Fatalf("%s: got %v", c.json, got)
+		}
+	}
+}
+
+func TestDecoyMaskBuildRejects(t *testing.T) {
+	for _, s := range []string{
+		`{}`,
+		`{"sni":"exa mple.com"}`,
+		`{"method":"bogus","sni":"example.com"}`,
+		`{"sni":"example.com","drop":0}`,
+		`{"sni":"example.com","drop":256}`,
+		`{"sni":"example.com","drop":-1}`,
+		`{"sni":"example.com","drop":"noop"}`,
+		`{"sni":"example.com","drop":true}`,
+	} {
+		var mask DecoyMask
+		if err := json.Unmarshal([]byte(s), &mask); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mask.Build(); err == nil {
+			t.Errorf("%s must be refused", s)
+		}
+	}
+}
+
+func TestDecoyMaskInFinalMask(t *testing.T) {
+	var config StreamConfig
+	if err := json.Unmarshal([]byte(`{"finalmask":{"tcp":[{"type":"decoy","settings":{"method":"sni","sni":"hcaptcha.com"}}]}}`), &config); err != nil {
+		t.Fatal(err)
+	}
+	built, err := config.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(built.Tcpmasks) != 1 {
+		t.Fatalf("got %d tcp masks", len(built.Tcpmasks))
+	}
+	instance, err := built.Tcpmasks[0].GetInstance()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, ok := instance.(*decoy.Config); !ok || c.Sni != "hcaptcha.com" || c.Method != decoy.Method_SNI {
+		t.Fatalf("got %#v", instance)
+	}
+}

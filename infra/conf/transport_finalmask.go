@@ -24,6 +24,7 @@ import (
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/finalmask/borrow"
+	"github.com/xtls/xray-core/transport/internet/finalmask/decoy"
 	"github.com/xtls/xray-core/transport/internet/finalmask/filter"
 	"github.com/xtls/xray-core/transport/internet/finalmask/fragment"
 	"github.com/xtls/xray-core/transport/internet/finalmask/header/custom"
@@ -90,6 +91,7 @@ var (
 		"borrow":         func() interface{} { return new(BorrowMask) },
 		"merge":          func() interface{} { return new(MergeMask) },
 		"sudoku":         func() interface{} { return new(Sudoku) },
+		"decoy":          func() interface{} { return new(DecoyMask) },
 		"xmc":            func() interface{} { return new(XMC) },
 	}, "type", "settings")
 
@@ -301,6 +303,55 @@ func (c *HeaderCustomTCP) Build() (proto.Message, error) {
 		Servers: servers,
 		Errors:  errors,
 	}, nil
+}
+
+type DecoyMask struct {
+	Method string          `json:"method"`
+	SNI    string          `json:"sni"`
+	Drop   json.RawMessage `json:"drop"`
+}
+
+var decoyMethods = map[string]decoy.Method{"": decoy.Method_SNI, "name": decoy.Method_NAME, "sni": decoy.Method_SNI, "record": decoy.Method_RECORD, "hello": decoy.Method_HELLO}
+
+func (c *DecoyMask) Build() (proto.Message, error) {
+	method, ok := decoyMethods[c.Method]
+	if !ok {
+		return nil, errors.New(`decoy "method" must be name, sni, record or hello, got `, c.Method)
+	}
+	if !validDecoyName(c.SNI) {
+		return nil, errors.New(`decoy "sni" must be a domain name, got `, c.SNI)
+	}
+	config := &decoy.Config{Method: method, Sni: c.SNI}
+	var word string
+	var ttl uint32
+	switch {
+	case len(c.Drop) == 0:
+	case json.Unmarshal(c.Drop, &word) == nil:
+		switch word {
+		case "", "auto":
+		case "ip-options":
+			config.Drop = decoy.Drop_IP_OPTIONS
+		default:
+			return nil, errors.New(`decoy "drop" must be "auto", "ip-options" or a TTL, got `, word)
+		}
+	case json.Unmarshal(c.Drop, &ttl) == nil && ttl >= 1 && ttl <= 255:
+		config.Drop, config.Ttl = decoy.Drop_TTL, ttl
+	default:
+		return nil, errors.New(`decoy "drop" must be "auto", "ip-options" or a TTL 1..255, got `, string(c.Drop))
+	}
+	return config, nil
+}
+
+func validDecoyName(name string) bool {
+	if name == "" || len(name) > 253 {
+		return false
+	}
+	for _, c := range []byte(name) {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '-') {
+			return false
+		}
+	}
+	return true
 }
 
 type FragmentMask struct {
