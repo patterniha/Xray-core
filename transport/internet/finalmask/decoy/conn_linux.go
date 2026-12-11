@@ -4,8 +4,6 @@ package decoy
 
 import (
 	"context"
-	"strconv"
-	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -13,30 +11,19 @@ import (
 
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/transport/internet"
 	"golang.org/x/sys/unix"
 )
 
 const (
-	decoyQueueWait    = time.Second
-	decoyStampWait    = 200 * time.Millisecond
-	decoyDMASettle    = 2 * time.Millisecond
-	decoyPoll         = time.Millisecond
-	decoyAckWait      = 5 * time.Second
-	decoyDropLifetime = 10 * time.Minute
-	decoyMostHops     = 40
-	decoyHopsWait     = 2500 * time.Millisecond
-	decoyHopsSettle   = 300 * time.Millisecond
-	decoyTTLMargin    = 2
-	decoyNearHops     = 2
-	decoyStampFlags   = unix.SOF_TIMESTAMPING_TX_SOFTWARE | decoyStampQuiet
-	decoyStampQuiet   = unix.SOF_TIMESTAMPING_SOFTWARE | unix.SOF_TIMESTAMPING_OPT_ID | unix.SOF_TIMESTAMPING_OPT_TSONLY
-	decoyFailLifetime = time.Minute
+	decoyQueueWait  = time.Second
+	decoyPoll       = time.Millisecond
+	decoyAckWait    = 5 * time.Second
+	decoyProbeFloor = 50 * time.Millisecond
 )
 
 var ipOptionNops = []byte{1, 1, 1, 1}
 
-var decoyNoStamps atomic.Bool
+var md5Key = []byte("xray")
 
 type decoyConn struct {
 	net.Conn
@@ -78,13 +65,6 @@ func (c *decoyConn) Splice() bool {
 	return true
 }
 
-func ttlSockopt(ipv6 bool) (level, opt int) {
-	if ipv6 {
-		return unix.IPPROTO_IPV6, unix.IPV6_UNICAST_HOPS
-	}
-	return unix.IPPROTO_IP, unix.IP_TTL
-}
-
 func (c *decoyConn) SyscallConn() (syscall.RawConn, error) {
 	if sc, ok := c.Conn.(syscall.Conn); ok {
 		return sc.SyscallConn()
@@ -113,39 +93,107 @@ func (c *decoyConn) Write(p []byte) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	drop, key := c.resolveDrop()
-	if !drop.usable(c.ipv6) {
-		errors.LogWarning(c.ctx, "finalmask decoy: no way to drop the decoy is known for ", c.RemoteAddr(), ", sent unchanged")
-		return c.Conn.Write(p)
+	addr, _ := c.RemoteAddr().(*net.TCPAddr)
+	start := tcpInfo(raw)
+	sent := 0
+	probe := 0
+	var probed probeResult
+	if c.opt.mode == dropAuto && addr != nil {
+		probe = hops.probeTTL(addr.IP.String())
 	}
-	if len(plan.pre) > 0 {
-		if n, err := c.Conn.Write(plan.pre); err != nil {
-			return n, err
+	if probe > 0 {
+		var b []byte
+		if b, plan, ok = plan.splitFirst(); ok {
+			probed = probeSend(raw, c.Conn, b, probe, c.ipv6)
+			if probed == probeFailed {
+				c.Conn.Close()
+				return 0, errors.New("finalmask decoy: the hop probe failed")
+			}
+			sent = len(b)
+			hops.learn(addr.IP.String(), probe, probed == probeReached)
+			errors.LogInfo(c.ctx, "finalmask decoy: probe with TTL ", probe, " to ", c.RemoteAddr(), probed)
 		}
 	}
-	before, err := decoySend(raw, plan.real, plan.decoy, drop, c.ipv6)
-	if err != nil {
-		c.Conn.Close()
-		return len(plan.pre), err
+	drop := c.pickDrop(addr)
+	if !drop.usable(c.ipv6) {
+		errors.LogWarning(c.ctx, "finalmask decoy: no way to drop the decoy is known for ", c.RemoteAddr(), ", sent unchanged")
+		n, err := c.Conn.Write(p[sent:])
+		return sent + n, err
 	}
-	errors.LogDebug(c.ctx, "finalmask decoy: ", plan.how, " decoy sent with ", drop.String())
-	go c.watchDecoy(raw, before, key)
+	if len(plan.pre) > 0 {
+		n, err := c.Conn.Write(plan.pre)
+		sent += n
+		if err != nil {
+			return sent, err
+		}
+	}
+	if err := decoySend(raw, addr, plan.real, plan.decoy, drop, c.ipv6); err != nil {
+		c.Conn.Close()
+		return sent, err
+	}
+	sent += len(plan.real)
+	errors.LogDebug(c.ctx, "finalmask decoy: ", plan.how, " decoy sent with ", drop)
+	go c.watchDecoy(raw, start, drop, addr, len(plan.real), probed == probeDied)
 	if len(plan.tail) > 0 {
-		if _, err := c.Conn.Write(plan.tail); err != nil {
-			return 0, err
+		n, err := c.Conn.Write(plan.tail)
+		sent += n
+		if err != nil {
+			return sent, err
 		}
 	}
 	return len(p), nil
 }
 
-func (c *decoyConn) watchDecoy(raw syscall.RawConn, before *unix.TCPInfo, key string) {
-	defer raw.Control(func(fd uintptr) {
-		_ = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_TIMESTAMPING, 0)
-		drainErrQueue(int(fd))
-	})
+func (c *decoyConn) pickDrop(addr *net.TCPAddr) decoyDrop {
+	switch c.opt.mode {
+	case dropTTL:
+		return decoyDrop{kind: dropTTL, ttl: c.opt.ttl}
+	case dropOptions:
+		return decoyDrop{kind: dropOptions}
+	case dropMD5:
+		return decoyDrop{kind: dropMD5}
+	}
+	if addr == nil {
+		return decoyDrop{}
+	}
+	return hops.drop(addr.IP.String(), c.ipv6, md5Works())
+}
+
+type outcome int
+
+const (
+	outcomeUnknown outcome = iota
+	outcomeDropped
+	outcomeReached
+)
+
+func (o outcome) String() string {
+	return [...]string{"unknown", "dropped before the server", "reached the server"}[o]
+}
+
+func classify(before, after *unix.TCPInfo, probeDied bool) outcome {
+	bytes := after.Bytes_retrans - before.Bytes_retrans
+	segs := after.Total_retrans - before.Total_retrans
+	if probeDied {
+		switch {
+		case bytes > 1:
+			return outcomeDropped
+		case bytes == 1:
+			return outcomeReached
+		}
+		return outcomeUnknown
+	}
+	if bytes == 0 && segs == 0 {
+		return outcomeReached
+	}
+	return outcomeDropped
+}
+
+func (c *decoyConn) watchDecoy(raw syscall.RawConn, before *unix.TCPInfo, drop decoyDrop, addr *net.TCPAddr, n int, probeDied bool) {
 	if before == nil {
 		return
 	}
+	wait := 5 * time.Millisecond
 	deadline := time.Now().Add(decoyAckWait)
 	for time.Now().Before(deadline) {
 		info := tcpInfo(raw)
@@ -153,130 +201,195 @@ func (c *decoyConn) watchDecoy(raw syscall.RawConn, before *unix.TCPInfo, key st
 			return
 		}
 		if info.Unacked == 0 && info.Notsent_bytes == 0 {
-			if decoyReached(before, info) {
-				errors.LogWarning(c.ctx, "finalmask decoy: the decoy reached ", c.RemoteAddr(), ", it was acked without a retransmission")
-				if key != "" {
-					decoyDrops.stepDown(key, c.ipv6)
+			o := classify(before, info, probeDied)
+			if o == outcomeReached {
+				errors.LogWarning(c.ctx, "finalmask decoy: the ", n, " byte decoy sent with ", drop, " reached ", c.RemoteAddr(), ", this connection carried the decoy")
+				if c.opt.mode == dropAuto && addr != nil {
+					hops.reached(addr.IP.String(), drop)
 				}
+			} else {
+				errors.LogDebug(c.ctx, "finalmask decoy: the decoy sent with ", drop, " to ", c.RemoteAddr(), ": ", o)
 			}
 			return
 		}
-		time.Sleep(10 * time.Millisecond)
+		time.Sleep(wait)
+		wait = min(2*wait, 100*time.Millisecond)
 	}
 }
 
-func decoyReached(before, after *unix.TCPInfo) bool {
-	return after.Total_retrans == before.Total_retrans && after.Bytes_retrans == before.Bytes_retrans
+func ttlSockopt(ipv6 bool) (level, opt int) {
+	if ipv6 {
+		return unix.IPPROTO_IPV6, unix.IPV6_UNICAST_HOPS
+	}
+	return unix.IPPROTO_IP, unix.IP_TTL
 }
 
-func (c *decoyConn) resolveDrop() (decoyDrop, string) {
-	switch c.opt.drop {
-	case decoyDropNoop:
-		return decoyDrop{noop: true}, ""
-	case decoyDropAuto:
-		addr, ok := c.RemoteAddr().(*net.TCPAddr)
-		if !ok {
-			return decoyDrop{noop: !c.ipv6}, ""
+func md5Sig(ip net.IP, key []byte) *unix.TCPMD5Sig {
+	s := &unix.TCPMD5Sig{Keylen: uint16(len(key))}
+	copy(s.Key[:], key)
+	a := (*[128]byte)(unsafe.Pointer(&s.Addr))
+	if v4 := ip.To4(); v4 != nil {
+		*(*uint16)(unsafe.Pointer(&a[0])) = unix.AF_INET
+		copy(a[4:8], v4)
+	} else {
+		*(*uint16)(unsafe.Pointer(&a[0])) = unix.AF_INET6
+		copy(a[8:24], ip.To16())
+	}
+	return s
+}
+
+func setMD5(fd int, ip net.IP, key []byte) error {
+	return unix.SetsockoptTCPMD5Sig(fd, unix.IPPROTO_TCP, unix.TCP_MD5SIG, md5Sig(ip, key))
+}
+
+var md5State atomic.Int32
+
+func md5Works() bool {
+	if s := md5State.Load(); s != 0 {
+		return s > 0
+	}
+	ok := false
+	if fd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0); err == nil {
+		ok = setMD5(fd, net.IP{127, 0, 0, 1}, md5Key) == nil
+		unix.Close(fd)
+	}
+	if ok {
+		md5State.Store(1)
+	} else {
+		md5State.Store(-1)
+	}
+	return ok
+}
+
+type socketState struct {
+	ttl int
+}
+
+func (d decoyDrop) apply(fd int, ip net.IP, ipv6 bool) (socketState, error) {
+	var st socketState
+	switch d.kind {
+	case dropTTL:
+		level, opt := ttlSockopt(ipv6)
+		ttl, err := unix.GetsockoptInt(fd, level, opt)
+		if err != nil {
+			return st, err
 		}
-		return decoyDrops.get(c.ctx, addr, c.ipv6), addr.IP.String()
-	default:
-		return decoyDrop{ttl: c.opt.drop}, ""
-	}
-}
-
-type decoyDrop struct {
-	ttl  int
-	noop bool
-}
-
-func (d decoyDrop) String() string {
-	if d.noop {
-		return "IP options"
-	}
-	return "TTL " + strconv.Itoa(d.ttl)
-}
-
-func (d decoyDrop) usable(ipv6 bool) bool {
-	return d.ttl > 0 || d.noop && !ipv6
-}
-
-func (d decoyDrop) apply(fd int, ipv6 bool) error {
-	if d.noop {
+		st.ttl = ttl
+		return st, unix.SetsockoptInt(fd, level, opt, d.ttl)
+	case dropOptions:
 		if ipv6 {
-			return errors.New("finalmask decoy: IP options can't drop an IPv6 packet, give a TTL")
+			return st, errors.New("finalmask decoy: IP options can't drop an IPv6 packet")
 		}
-		return unix.SetsockoptString(fd, unix.IPPROTO_IP, unix.IP_OPTIONS, string(ipOptionNops))
+		return st, unix.SetsockoptString(fd, unix.IPPROTO_IP, unix.IP_OPTIONS, string(ipOptionNops))
+	case dropMD5:
+		if ip == nil {
+			return st, errors.New("finalmask decoy: TCP MD5 needs the server address")
+		}
+		return st, setMD5(fd, ip, md5Key)
 	}
-	if d.ttl < 1 {
-		return errors.New("finalmask decoy: no way to drop the decoy is known for this server")
-	}
-	level, opt := ttlSockopt(ipv6)
-	return unix.SetsockoptInt(fd, level, opt, d.ttl)
+	return st, errors.New("finalmask decoy: no way to drop the decoy is known for this server")
 }
 
-func (d decoyDrop) restore(fd int, ipv6 bool, defTTL int) error {
-	if d.noop {
+func (d decoyDrop) restore(fd int, ip net.IP, ipv6 bool, st socketState) error {
+	switch d.kind {
+	case dropTTL:
+		level, opt := ttlSockopt(ipv6)
+		return unix.SetsockoptInt(fd, level, opt, st.ttl)
+	case dropOptions:
 		return unix.SetsockoptString(fd, unix.IPPROTO_IP, unix.IP_OPTIONS, "")
+	case dropMD5:
+		return setMD5(fd, ip, nil)
 	}
-	level, opt := ttlSockopt(ipv6)
-	return unix.SetsockoptInt(fd, level, opt, defTTL)
+	return nil
 }
 
-func decoySend(raw syscall.RawConn, real, decoy []byte, drop decoyDrop, ipv6 bool) (*unix.TCPInfo, error) {
+func withDrop(raw syscall.RawConn, addr *net.TCPAddr, drop decoyDrop, ipv6 bool, send func() error) error {
+	var ip net.IP
+	if addr != nil {
+		ip = addr.IP
+	}
+	waitUnsent(raw)
+	var st socketState
+	var ctlErr error
+	if err := raw.Control(func(fd uintptr) { st, ctlErr = drop.apply(int(fd), ip, ipv6) }); err != nil {
+		return err
+	}
+	if ctlErr != nil {
+		return errors.New("finalmask decoy: failed to set up ", drop).Base(ctlErr)
+	}
+	sendErr := send()
+	if sendErr == nil {
+		waitSent(raw)
+	}
+	var rerr error
+	if err := raw.Control(func(fd uintptr) { rerr = drop.restore(int(fd), ip, ipv6, st) }); err != nil {
+		rerr = err
+	}
+	if sendErr != nil {
+		return sendErr
+	}
+	if rerr != nil {
+		return errors.New("finalmask decoy: failed to restore the socket after ", drop).Base(rerr)
+	}
+	return nil
+}
+
+func decoySend(raw syscall.RawConn, addr *net.TCPAddr, real, decoy []byte, drop decoyDrop, ipv6 bool) error {
 	if len(real) != len(decoy) || len(real) == 0 {
-		return nil, errors.New("finalmask decoy: internal error, the decoy and the real bytes differ in length")
+		return errors.New("finalmask decoy: internal error, the decoy and the real bytes differ in length")
 	}
 	buf, err := newDecoyBuffer(decoy)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer buf.close()
-
-	waitUnsent(raw)
-	var defTTL int
-	var ctlErr error
-	if err := raw.Control(func(fd uintptr) {
-		level, opt := ttlSockopt(ipv6)
-		if defTTL, ctlErr = unix.GetsockoptInt(int(fd), level, opt); ctlErr != nil {
-			return
-		}
-		if ctlErr = drop.apply(int(fd), ipv6); ctlErr != nil {
-			return
-		}
-		_ = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_TIMESTAMPING, decoyStampFlags)
-	}); err != nil {
-		return nil, err
-	}
-	if ctlErr != nil {
-		return nil, ctlErr
-	}
-	restore := func() error {
-		var rerr error
-		if err := raw.Control(func(fd uintptr) {
-			rerr = drop.restore(int(fd), ipv6, defTTL)
-			_ = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_TIMESTAMPING, decoyStampQuiet)
-			drainErrQueue(int(fd))
-		}); err != nil {
+	return withDrop(raw, addr, drop, ipv6, func() error {
+		if err := buf.send(raw); err != nil {
 			return err
 		}
-		return rerr
-	}
+		waitSent(raw)
+		copy(buf.mem, real)
+		return nil
+	})
+}
 
-	if err := buf.send(raw); err != nil {
-		_ = restore()
-		return nil, err
+type probeResult int
+
+const (
+	probeNone probeResult = iota
+	probeReached
+	probeDied
+	probeFailed
+)
+
+func (r probeResult) String() string {
+	return [...]string{"", " reached the server", " died on the way", " failed"}[r]
+}
+
+func probeSend(raw syscall.RawConn, conn net.Conn, b []byte, ttl int, ipv6 bool) probeResult {
+	err := withDrop(raw, nil, decoyDrop{kind: dropTTL, ttl: ttl}, ipv6, func() error {
+		_, err := conn.Write(b)
+		return err
+	})
+	if err != nil {
+		return probeFailed
 	}
-	if decoyNoStamps.Load() || !waitStamp(raw) {
-		decoyNoStamps.Store(true)
-		waitUnsent(raw)
+	wait := decoyProbeFloor
+	if info := tcpInfo(raw); info != nil {
+		wait += 2 * time.Duration(info.Rtt) * time.Microsecond
 	}
-	time.Sleep(decoyDMASettle)
-	before := tcpInfo(raw)
-	copy(buf.mem, real)
-	if err := restore(); err != nil {
-		return nil, errors.New("finalmask decoy: failed to restore the socket after the decoy").Base(err)
+	deadline := time.Now().Add(wait)
+	for time.Now().Before(deadline) {
+		info := tcpInfo(raw)
+		if info == nil {
+			return probeFailed
+		}
+		if info.Unacked == 0 {
+			return probeReached
+		}
+		time.Sleep(decoyPoll)
 	}
-	return before, nil
+	return probeDied
 }
 
 // decoyBuffer holds the decoy in pages the queued skb keeps referencing: a memfd sent with
@@ -402,53 +515,30 @@ func spliceDecoy(raw syscall.RawConn, pipe [2]int, mem []byte) error {
 	return nil
 }
 
-// waitStamp waits for the software TX timestamp: the decoy reached the driver.
-func waitStamp(raw syscall.RawConn) bool {
-	deadline := time.Now().Add(decoyStampWait)
-	buf, oob := make([]byte, 64), make([]byte, 512)
+// waitSent returns once TCP sent everything queued and the driver freed every sent copy
+// (SK_MEMINFO_WMEM_ALLOC back to 0), so the pages are no longer read for this transmission.
+func waitSent(raw syscall.RawConn) {
+	waitUnsent(raw)
+	deadline := time.Now().Add(decoyQueueWait)
 	for time.Now().Before(deadline) {
-		stamped := false
-		_ = raw.Control(func(fd uintptr) {
-			for {
-				_, oobn, _, _, err := unix.Recvmsg(int(fd), buf, oob, unix.MSG_ERRQUEUE|unix.MSG_DONTWAIT)
-				if err != nil {
-					return
-				}
-				if isSendStamp(oob[:oobn]) {
-					stamped = true
-				}
-			}
-		})
-		if stamped {
-			return true
+		if wmemAlloc(raw) <= 0 {
+			return
 		}
 		time.Sleep(decoyPoll)
 	}
-	return false
 }
 
-func isSendStamp(oob []byte) bool {
-	msgs, err := unix.ParseSocketControlMessage(oob)
-	if err != nil {
-		return false
-	}
-	for _, m := range msgs {
-		recverr := m.Header.Level == unix.SOL_IP && m.Header.Type == unix.IP_RECVERR ||
-			m.Header.Level == unix.SOL_IPV6 && m.Header.Type == unix.IPV6_RECVERR
-		if recverr && len(m.Data) >= 12 && m.Data[4] == unix.SO_EE_ORIGIN_TIMESTAMPING && *(*uint32)(unsafe.Pointer(&m.Data[8])) == unix.SCM_TSTAMP_SND {
-			return true
+func wmemAlloc(raw syscall.RawConn) int {
+	var m [unix.SK_MEMINFO_VARS]uint32
+	size := uint32(unsafe.Sizeof(m))
+	v := -1
+	_ = raw.Control(func(fd uintptr) {
+		_, _, e := unix.Syscall6(unix.SYS_GETSOCKOPT, fd, unix.SOL_SOCKET, unix.SO_MEMINFO, uintptr(unsafe.Pointer(&m[0])), uintptr(unsafe.Pointer(&size)), 0)
+		if e == 0 {
+			v = int(m[unix.SK_MEMINFO_WMEM_ALLOC])
 		}
-	}
-	return false
-}
-
-func drainErrQueue(fd int) {
-	buf, oob := make([]byte, 64), make([]byte, 512)
-	for {
-		if _, _, _, _, err := unix.Recvmsg(fd, buf, oob, unix.MSG_ERRQUEUE|unix.MSG_DONTWAIT); err != nil {
-			return
-		}
-	}
+	})
+	return v
 }
 
 func waitUnsent(raw syscall.RawConn) {
@@ -467,124 +557,4 @@ func tcpInfo(raw syscall.RawConn) *unix.TCPInfo {
 	var info *unix.TCPInfo
 	_ = raw.Control(func(fd uintptr) { info, _ = unix.GetsockoptTCPInfo(int(fd), unix.IPPROTO_TCP, unix.TCP_INFO) })
 	return info
-}
-
-type decoyDropCache struct {
-	mu      sync.Mutex
-	entries map[string]decoyDropEntry
-}
-
-type decoyDropEntry struct {
-	drop    decoyDrop
-	expires time.Time
-	ready   chan struct{}
-}
-
-var decoyDrops = &decoyDropCache{entries: map[string]decoyDropEntry{}}
-
-func (s *decoyDropCache) get(ctx context.Context, addr *net.TCPAddr, ipv6 bool) decoyDrop {
-	key := addr.IP.String()
-	s.mu.Lock()
-	now := time.Now()
-	for k, old := range s.entries {
-		if now.After(old.expires) {
-			delete(s.entries, k)
-		}
-	}
-	e, ok := s.entries[key]
-	if ok && time.Now().Before(e.expires) {
-		s.mu.Unlock()
-		<-e.ready
-		s.mu.Lock()
-		drop := s.entries[key].drop
-		s.mu.Unlock()
-		return drop
-	}
-	ready := make(chan struct{})
-	s.entries[key] = decoyDropEntry{expires: time.Now().Add(decoyDropLifetime), ready: ready}
-	s.mu.Unlock()
-
-	hops := measureHops(addr, ipv6)
-	drop := dropForHops(hops, ipv6)
-	errors.LogInfo(ctx, "finalmask decoy: ", key, " is ", hops, " hops away (0: unknown), decoy sent with ", drop.String())
-	lifetime := decoyDropLifetime
-	if hops == 0 {
-		lifetime = decoyFailLifetime
-	}
-	s.mu.Lock()
-	s.entries[key] = decoyDropEntry{drop: drop, expires: time.Now().Add(lifetime), ready: ready}
-	s.mu.Unlock()
-	close(ready)
-	return drop
-}
-
-func (s *decoyDropCache) stepDown(key string, ipv6 bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	e, ok := s.entries[key]
-	if !ok {
-		return
-	}
-	switch {
-	case e.drop.noop:
-		e.drop = decoyDrop{}
-	case e.drop.ttl > decoyTTLMargin:
-		e.drop.ttl -= decoyTTLMargin
-	default:
-		e.drop = decoyDrop{noop: !ipv6}
-	}
-	s.entries[key] = e
-}
-
-func dropForHops(hops int, ipv6 bool) decoyDrop {
-	if hops > decoyNearHops {
-		return decoyDrop{ttl: hops - decoyTTLMargin}
-	}
-	return decoyDrop{noop: !ipv6}
-}
-
-// measureHops dials with every TTL up to decoyMostHops at once; the lowest that connects
-// is the hop count, 0 if none does.
-func measureHops(addr *net.TCPAddr, ipv6 bool) int {
-	ctx, cancel := context.WithTimeout(context.Background(), decoyHopsWait)
-	defer cancel()
-	results := make(chan int, decoyMostHops)
-	var settle sync.Once
-	var wg sync.WaitGroup
-	for ttl := 1; ttl <= decoyMostHops; ttl++ {
-		wg.Add(1)
-		go func(ttl int) {
-			defer wg.Done()
-			d := net.Dialer{Control: func(network, address string, c syscall.RawConn) error {
-				for _, ctl := range internet.Controllers {
-					if err := ctl(network, address, c); err != nil {
-						return err
-					}
-				}
-				var serr error
-				if err := c.Control(func(fd uintptr) {
-					level, opt := ttlSockopt(ipv6)
-					serr = unix.SetsockoptInt(int(fd), level, opt, ttl)
-				}); err != nil {
-					return err
-				}
-				return serr
-			}}
-			conn, err := d.DialContext(ctx, "tcp", addr.String())
-			if err == nil {
-				conn.Close()
-				results <- ttl
-				settle.Do(func() { time.AfterFunc(decoyHopsSettle, cancel) })
-			}
-		}(ttl)
-	}
-	wg.Wait()
-	close(results)
-	hops := 0
-	for ttl := range results {
-		if hops == 0 || ttl < hops {
-			hops = ttl
-		}
-	}
-	return hops
 }

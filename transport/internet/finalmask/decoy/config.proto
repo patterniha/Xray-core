@@ -7,8 +7,8 @@ option java_package = "com.xray.transport.internet.finalmask.decoy";
 option java_multiple_files = true;
 
 enum Method {
-  NAME = 0;
-  SNI = 1;
+  SNI = 0;
+  NAME = 1;
   RECORD = 2;
   HELLO = 3;
 }
@@ -17,6 +17,7 @@ enum Drop {
   AUTO = 0;
   TTL = 1;
   IP_OPTIONS = 2;
+  MD5 = 3;
 }
 
 message Config {

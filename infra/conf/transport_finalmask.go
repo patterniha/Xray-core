@@ -331,13 +331,15 @@ func (c *DecoyMask) Build() (proto.Message, error) {
 		case "", "auto":
 		case "ip-options":
 			config.Drop = decoy.Drop_IP_OPTIONS
+		case "md5":
+			config.Drop = decoy.Drop_MD5
 		default:
-			return nil, errors.New(`decoy "drop" must be "auto", "ip-options" or a TTL, got `, word)
+			return nil, errors.New(`decoy "drop" must be "auto", "md5", "ip-options" or a TTL, got `, word)
 		}
 	case json.Unmarshal(c.Drop, &ttl) == nil && ttl >= 1 && ttl <= 255:
 		config.Drop, config.Ttl = decoy.Drop_TTL, ttl
 	default:
-		return nil, errors.New(`decoy "drop" must be "auto", "ip-options" or a TTL 1..255, got `, string(c.Drop))
+		return nil, errors.New(`decoy "drop" must be "auto", "md5", "ip-options" or a TTL 1..255, got `, string(c.Drop))
 	}
 	return config, nil
 }

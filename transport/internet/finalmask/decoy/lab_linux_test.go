@@ -15,8 +15,10 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	gonet "net"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -33,6 +35,7 @@ const (
 	labBlocked = "blocked-site.example.org"
 	labAllowed = "allowed.example.com"
 	labServer  = "10.77.4.2"
+	labServer6 = "fd77:4::2"
 	labPrefix  = "xdecoy"
 )
 
@@ -57,7 +60,13 @@ func labTeardown() {
 	}
 }
 
+func labHasIPv6() bool {
+	_, err := os.Stat("/proc/sys/net/ipv6")
+	return err == nil
+}
+
 func labSetup(t *testing.T) {
+	v6 := labHasIPv6()
 	labTeardown()
 	t.Cleanup(labTeardown)
 	for _, ns := range labNamespaces {
@@ -69,6 +78,10 @@ func labSetup(t *testing.T) {
 		labRun(t, "ip", "link", "add", ia, "netns", labPrefix+a, "type", "veth", "peer", "name", ib, "netns", labPrefix+b)
 		labNS(t, a, "ip", "addr", "add", fmt.Sprintf("10.77.%d.2/24", n), "dev", ia)
 		labNS(t, b, "ip", "addr", "add", fmt.Sprintf("10.77.%d.1/24", n), "dev", ib)
+		if v6 {
+			labNS(t, a, "ip", "addr", "add", fmt.Sprintf("fd77:%d::2/64", n), "dev", ia, "nodad")
+			labNS(t, b, "ip", "addr", "add", fmt.Sprintf("fd77:%d::1/64", n), "dev", ib, "nodad")
+		}
 		labNS(t, a, "ip", "link", "set", ia, "up")
 		labNS(t, b, "ip", "link", "set", ib, "up")
 	}
@@ -82,26 +95,47 @@ func labSetup(t *testing.T) {
 	labNS(t, "r2", "ip", "route", "add", "default", "via", "10.77.3.1")
 	labNS(t, "r3", "ip", "route", "add", "default", "via", "10.77.3.2")
 	labNS(t, "s", "ip", "route", "add", "default", "via", "10.77.4.1")
+	families := []string{"iptables"}
+	if v6 {
+		families = append(families, "ip6tables")
+		labNS(t, "c", "ip", "-6", "route", "add", "default", "via", "fd77:1::1")
+		labNS(t, "m", "ip", "-6", "route", "add", "default", "via", "fd77:2::1")
+		labNS(t, "r2", "ip", "-6", "route", "add", "fd77:1::/64", "via", "fd77:2::2")
+		labNS(t, "r2", "ip", "-6", "route", "add", "default", "via", "fd77:3::1")
+		labNS(t, "r3", "ip", "-6", "route", "add", "default", "via", "fd77:3::2")
+		labNS(t, "s", "ip", "-6", "route", "add", "default", "via", "fd77:4::1")
+	}
 	for _, ns := range []string{"m", "r2", "r3"} {
 		labNS(t, ns, "sysctl", "-qw", "net.ipv4.ip_forward=1")
+		if v6 {
+			labNS(t, ns, "sysctl", "-qw", "net.ipv6.conf.all.forwarding=1")
+		}
 	}
-	ipt := func(ns string, rule ...string) { labNS(t, ns, append([]string{"iptables"}, rule...)...) }
-	ipt("m", "-A", "FORWARD", "-m", "connmark", "--mark", "1", "-j", "ACCEPT")
-	ipt("m", "-A", "FORWARD", "-p", "tcp", "--dport", "443", "-m", "string", "--string", labAllowed, "--algo", "bm", "-j", "CONNMARK", "--set-mark", "1")
-	ipt("m", "-A", "FORWARD", "-p", "tcp", "--dport", "443", "-m", "string", "--string", labBlocked, "--algo", "bm", "-j", "REJECT", "--reject-with", "tcp-reset")
-	ipt("r2", "-A", "FORWARD", "-m", "u32", "--u32", "0>>24&0xF=6:15", "-j", "DROP")
+	for _, ipt := range families {
+		rule := func(ns string, args ...string) { labNS(t, ns, append([]string{ipt}, args...)...) }
+		rule("m", "-A", "FORWARD", "-m", "connmark", "--mark", "1", "-j", "ACCEPT")
+		rule("m", "-A", "FORWARD", "-p", "tcp", "--dport", "443", "-m", "string", "--string", labAllowed, "--algo", "bm", "-j", "CONNMARK", "--set-mark", "1")
+		rule("m", "-A", "FORWARD", "-p", "tcp", "--dport", "443", "-m", "string", "--string", labBlocked, "--algo", "bm", "-j", "REJECT", "--reject-with", "tcp-reset")
+	}
+	labNS(t, "r2", "iptables", "-A", "FORWARD", "-m", "u32", "--u32", "0>>24&0xF=6:15", "-j", "DROP")
 }
 
 func labAllowedSeen(t *testing.T) int {
-	out := labNS(t, "m", "iptables", "-nvxL", "FORWARD")
-	for _, line := range strings.Split(out, "\n") {
-		if strings.Contains(line, "CONNMARK") {
-			var n int
-			fmt.Sscan(strings.Fields(line)[0], &n)
-			return n
+	total := 0
+	families := []string{"iptables"}
+	if labHasIPv6() {
+		families = append(families, "ip6tables")
+	}
+	for _, ipt := range families {
+		for _, line := range strings.Split(labNS(t, "m", ipt, "-nvxL", "FORWARD"), "\n") {
+			if strings.Contains(line, "CONNMARK") {
+				var n int
+				fmt.Sscan(strings.Fields(line)[0], &n)
+				total += n
+			}
 		}
 	}
-	return 0
+	return total
 }
 
 func labSelf(ns string, env ...string) *exec.Cmd {
@@ -135,27 +169,25 @@ func TestDecoyLab(t *testing.T) {
 	}()
 	time.Sleep(500 * time.Millisecond)
 
-	noMemfd := "0"
-	client := func(dialMode string) (string, error) {
-		cmd := labSelf("c", "XRAY_DECOY_LAB_ROLE=client", "XRAY_DECOY_LAB_MODE="+dialMode, "XRAY_DECOY_LAB_NOMEMFD="+noMemfd)
+	client := func(mode, addr, noMemfd string, conns int) (string, error) {
+		cmd := labSelf("c", "XRAY_DECOY_LAB_ROLE=client", "XRAY_DECOY_LAB_MODE="+mode, "XRAY_DECOY_LAB_ADDR="+addr, "XRAY_DECOY_LAB_NOMEMFD="+noMemfd, fmt.Sprint("XRAY_DECOY_LAB_CONNS=", conns))
 		b, err := cmd.CombinedOutput()
-		if err != nil {
-			return string(b), err
+		if err == nil && strings.Count(string(b), "HANDSHAKE OK") != conns {
+			err = fmt.Errorf("not every handshake completed")
 		}
-		if !strings.Contains(string(b), "HANDSHAKE OK") {
-			return string(b), fmt.Errorf("no handshake")
-		}
-		return string(b), nil
+		return string(b), err
 	}
-	expectSNI := func(want string) {
+	expectSNI := func(want string, n int) {
 		t.Helper()
-		select {
-		case got := <-names:
-			if got != want {
-				t.Fatalf("server got SNI %q, want %q", got, want)
+		for i := 0; i < n; i++ {
+			select {
+			case got := <-names:
+				if got != want {
+					t.Fatalf("server got SNI %q, want %q", got, want)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("server saw no ClientHello")
 			}
-		case <-time.After(3 * time.Second):
-			t.Fatal("server saw no ClientHello")
 		}
 	}
 	drain := func() {
@@ -168,34 +200,83 @@ func TestDecoyLab(t *testing.T) {
 		}
 	}
 
-	if b, err := client(""); err == nil {
-		t.Fatalf("without decoy the middlebox must reset the connection:\n%s", b)
+	addrs := []string{labServer}
+	if labHasIPv6() {
+		addrs = append(addrs, labServer6)
+	} else {
+		t.Log("no IPv6 in this kernel, IPv6 cases skipped")
+	}
+	for _, addr := range addrs {
+		if b, err := client("", addr, "0", 1); err == nil {
+			t.Fatalf("%s without decoy the middlebox must reset the connection:\n%s", addr, b)
+		}
 	}
 	drain()
 
-	for _, noMemfd = range []string{"0", "1"} {
+	sni := `"sni":"` + labAllowed + `"`
+	type scenario struct {
+		mode, addr, noMemfd string
+		conns               int
+		setup, undo         []string
+	}
+	var scenarios []scenario
+	for _, noMemfd := range []string{"0", "1"} {
 		for _, mode := range []string{
-			`{"method":0,"sni":"` + labAllowed + `","drop":1,"ttl":2}`,
-			`{"method":1,"sni":"` + labAllowed + `","drop":1,"ttl":2}`,
-			`{"method":2,"sni":"` + labAllowed + `","drop":1,"ttl":2}`,
-			`{"method":3,"sni":"` + labAllowed + `","drop":1,"ttl":2}`,
-			`{"method":1,"sni":"` + labAllowed + `","drop":2}`,
-			`{"method":1,"sni":"` + labAllowed + `"}`,
+			`{"method":0,` + sni + `,"drop":1,"ttl":2}`,
+			`{"method":1,` + sni + `,"drop":1,"ttl":2}`,
+			`{"method":2,` + sni + `,"drop":1,"ttl":2}`,
+			`{"method":3,` + sni + `,"drop":1,"ttl":2}`,
+			`{"method":0,` + sni + `,"drop":2}`,
+			`{"method":0,` + sni + `,"drop":3}`,
 		} {
-			before := labAllowedSeen(t)
-			b, err := client(mode)
-			if err != nil {
-				t.Fatalf("%s (no memfd %s): %v\n%s", mode, noMemfd, err, b)
-			}
-			if want := fmt.Sprint("vmsplice ", noMemfd == "1"); !strings.Contains(b, want) {
-				t.Fatalf("%s: want %q in\n%s", mode, want, b)
-			}
-			expectSNI(labBlocked)
-			if labAllowedSeen(t) <= before {
-				t.Fatalf("%s (no memfd %s): the middlebox never saw the decoy", mode, noMemfd)
-			}
-			drain()
+			scenarios = append(scenarios, scenario{mode: mode, addr: labServer, noMemfd: noMemfd, conns: 1})
 		}
+	}
+	scenarios = append(scenarios,
+		scenario{mode: `{` + sni + `}`, addr: labServer, conns: 6},
+		scenario{mode: `{"method":0,` + sni + `,"drop":1,"ttl":2}`, addr: labServer6, conns: 1},
+		scenario{mode: `{"method":1,` + sni + `,"drop":3}`, addr: labServer6, conns: 1},
+		scenario{mode: `{` + sni + `}`, addr: labServer6, conns: 6},
+	)
+	tbf := []string{"tc", "qdisc", "add", "dev", labPrefix + "c1", "root", "tbf", "rate", "200kbit", "burst", "1600", "latency", "2s"}
+	untbf := []string{"tc", "qdisc", "del", "dev", labPrefix + "c1", "root"}
+	for _, mode := range []string{`{"method":0,` + sni + `,"drop":1,"ttl":2}`, `{"method":0,` + sni + `,"drop":3}`, `{` + sni + `}`} {
+		scenarios = append(scenarios, scenario{mode: mode, addr: labServer, conns: 3, setup: tbf, undo: untbf})
+	}
+
+	for _, sc := range scenarios {
+		if sc.addr == labServer6 && !labHasIPv6() {
+			continue
+		}
+		if sc.noMemfd == "" {
+			sc.noMemfd = "0"
+		}
+		name := fmt.Sprintf("%s to %s, no memfd %s, queued %v", sc.mode, sc.addr, sc.noMemfd, sc.setup != nil)
+		if sc.setup != nil {
+			labNS(t, "c", sc.setup...)
+		}
+		before := labAllowedSeen(t)
+		b, err := client(sc.mode, sc.addr, sc.noMemfd, sc.conns)
+		if sc.undo != nil {
+			labNS(t, "c", sc.undo...)
+		}
+		if err != nil {
+			t.Fatalf("%s: %v\n%s", name, err, b)
+		}
+		if want := fmt.Sprint("vmsplice ", sc.noMemfd == "1"); !strings.Contains(b, want) {
+			t.Fatalf("%s: want %q in\n%s", name, want, b)
+		}
+		expectSNI(labBlocked, sc.conns)
+		if seen := labAllowedSeen(t) - before; seen < sc.conns {
+			t.Fatalf("%s: the middlebox saw the decoy on %d of %d connections", name, seen, sc.conns)
+		}
+		drain()
+	}
+
+	b, _ := client(`{"method":0,`+sni+`,"drop":1,"ttl":10}`, labServer, "0", 1)
+	expectSNI(labAllowed, 1)
+	if !strings.Contains(b, "reached") {
+		t.Fatalf("a decoy with a TTL past the server must be reported as reached:\n%s", b)
 	}
 }
 
@@ -222,10 +303,21 @@ func labServe(t *testing.T) {
 		fmt.Printf("SNI %s\n", h.ServerName)
 		return &cert, nil
 	}}
+	if labHasIPv6() {
+		ln6, err := tls.Listen("tcp", "["+labServer6+"]:443", config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		go labAccept(ln6)
+	}
 	ln, err := tls.Listen("tcp", labServer+":443", config)
 	if err != nil {
 		t.Fatal(err)
 	}
+	labAccept(ln)
+}
+
+func labAccept(ln gonet.Listener) {
 	for {
 		c, err := ln.Accept()
 		if err != nil {
@@ -243,7 +335,7 @@ func labClient(t *testing.T, dialMode string) {
 	if os.Getenv("XRAY_DECOY_LAB_NOMEMFD") == "1" {
 		decoyMemfdCreate = func(string, int) (int, error) { return -1, unix.EPERM }
 	}
-	dest := net.TCPDestination(net.ParseAddress(labServer), 443)
+	dest := net.TCPDestination(net.ParseAddress(os.Getenv("XRAY_DECOY_LAB_ADDR")), 443)
 	dialTCP := func(ctx context.Context, dest net.Destination) (net.Conn, error) {
 		return internet.DialSystem(ctx, dest, nil)
 	}
@@ -255,19 +347,22 @@ func labClient(t *testing.T, dialMode string) {
 		}
 		masks = append(masks, &config)
 	}
-	conn, err := finalmask.NewFinalMask(masks, nil, dialTCP, nil, nil, nil).DialTCP(context.Background(), dest)
-	if err != nil {
-		t.Fatal(err)
+	conns, _ := strconv.Atoi(os.Getenv("XRAY_DECOY_LAB_CONNS"))
+	for i := 0; i < max(conns, 1); i++ {
+		conn, err := finalmask.NewFinalMask(masks, nil, dialTCP, nil, nil, nil).DialTCP(context.Background(), dest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := tls.Client(conn, &tls.Config{ServerName: labBlocked, InsecureSkipVerify: true})
+		_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+		if err := c.Handshake(); err != nil {
+			t.Fatal(err)
+		}
+		line, err := bufio.NewReader(c).ReadString('\n')
+		if err != nil || line != "hello\n" {
+			t.Fatalf("read %q: %v", line, err)
+		}
+		conn.Close()
+		fmt.Println("HANDSHAKE OK, vmsplice", decoyNoMemfd.Load())
 	}
-	defer conn.Close()
-	c := tls.Client(conn, &tls.Config{ServerName: labBlocked, InsecureSkipVerify: true})
-	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
-	if err := c.Handshake(); err != nil {
-		t.Fatal(err)
-	}
-	line, err := bufio.NewReader(c).ReadString('\n')
-	if err != nil || line != "hello\n" {
-		t.Fatalf("read %q: %v", line, err)
-	}
-	fmt.Println("HANDSHAKE OK, vmsplice", decoyNoMemfd.Load())
 }

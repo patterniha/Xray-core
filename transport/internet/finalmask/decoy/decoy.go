@@ -14,26 +14,45 @@ import (
 type decoyMethod int
 
 const (
-	decoyName decoyMethod = iota
-	decoySNI
+	decoySNI decoyMethod = iota
+	decoyName
 	decoyRecord
 	decoyHello
 )
 
+type dropMode int
+
 const (
-	decoyDropAuto = 0
-	decoyDropNoop = -1
+	dropAuto dropMode = iota
+	dropTTL
+	dropOptions
+	dropMD5
 )
 
 type decoyOption struct {
 	method decoyMethod
 	decoy  string
-	drop   int
+	mode   dropMode
+	ttl    int
 }
 
 type decoyPlan struct {
 	pre, real, decoy, tail []byte
 	how                    string
+}
+
+func (p decoyPlan) splitFirst() ([]byte, decoyPlan, bool) {
+	if len(p.pre) > 0 {
+		b := p.pre[:1]
+		p.pre = p.pre[1:]
+		return b, p, true
+	}
+	if len(p.real) < 2 || p.real[0] != p.decoy[0] {
+		return nil, p, false
+	}
+	b := p.real[:1]
+	p.real, p.decoy = p.real[1:], p.decoy[1:]
+	return b, p, true
 }
 
 const (

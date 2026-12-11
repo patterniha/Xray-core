@@ -16,6 +16,7 @@ func TestDecoyMaskBuild(t *testing.T) {
 		{`{"method":"name","sni":"a.example.com","drop":"auto"}`, &decoy.Config{Method: decoy.Method_NAME, Sni: "a.example.com"}},
 		{`{"method":"record","sni":"example.com","drop":8}`, &decoy.Config{Method: decoy.Method_RECORD, Sni: "example.com", Drop: decoy.Drop_TTL, Ttl: 8}},
 		{`{"method":"hello","sni":"example.com","drop":"ip-options"}`, &decoy.Config{Method: decoy.Method_HELLO, Sni: "example.com", Drop: decoy.Drop_IP_OPTIONS}},
+		{`{"method":"sni","sni":"example.com","drop":"md5"}`, &decoy.Config{Method: decoy.Method_SNI, Sni: "example.com", Drop: decoy.Drop_MD5}},
 	}
 	for _, c := range cases {
 		var mask DecoyMask
@@ -43,6 +44,7 @@ func TestDecoyMaskBuildRejects(t *testing.T) {
 		`{"sni":"example.com","drop":-1}`,
 		`{"sni":"example.com","drop":"noop"}`,
 		`{"sni":"example.com","drop":true}`,
+		`{"sni":"example.com","drop":"MD5"}`,
 	} {
 		var mask DecoyMask
 		if err := json.Unmarshal([]byte(s), &mask); err != nil {

@@ -9,31 +9,59 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
 
-func TestDropForHops(t *testing.T) {
-	if d := dropForHops(12, false); d.ttl != 10 || d.noop {
-		t.Errorf("12 hops: %+v", d)
+func TestClassify(t *testing.T) {
+	before := &unix.TCPInfo{Total_retrans: 1, Bytes_retrans: 100}
+	cases := []struct {
+		after     unix.TCPInfo
+		probeDied bool
+		want      outcome
+	}{
+		{unix.TCPInfo{Total_retrans: 1, Bytes_retrans: 100}, false, outcomeReached},
+		{unix.TCPInfo{Total_retrans: 2, Bytes_retrans: 400}, false, outcomeDropped},
+		{unix.TCPInfo{Total_retrans: 2, Bytes_retrans: 101}, true, outcomeReached},
+		{unix.TCPInfo{Total_retrans: 2, Bytes_retrans: 300}, true, outcomeDropped},
+		{unix.TCPInfo{Total_retrans: 2, Bytes_retrans: 100}, true, outcomeUnknown},
 	}
-	for _, hops := range []int{0, 1, 2} {
-		if d := dropForHops(hops, false); !d.noop {
-			t.Errorf("%d hops on IPv4 must fall back to IP options: %+v", hops, d)
-		}
-		if d := dropForHops(hops, true); d.noop || d.ttl != 0 {
-			t.Errorf("%d hops on IPv6 has no fallback: %+v", hops, d)
+	for _, c := range cases {
+		if got := classify(before, &c.after, c.probeDied); got != c.want {
+			t.Errorf("%+v probe died %v: got %v, want %v", c.after, c.probeDied, got, c.want)
 		}
 	}
 }
 
-func TestDecoyReached(t *testing.T) {
-	before := &unix.TCPInfo{Total_retrans: 1, Bytes_retrans: 100}
-	if !decoyReached(before, &unix.TCPInfo{Total_retrans: 1, Bytes_retrans: 100}) {
-		t.Error("acked without a retransmission means the decoy reached the server")
+func TestMD5Sig(t *testing.T) {
+	s := md5Sig(net.IP{10, 1, 2, 3}, []byte("k"))
+	a := (*[128]byte)(unsafe.Pointer(&s.Addr))
+	if *(*uint16)(unsafe.Pointer(&a[0])) != unix.AF_INET || string(a[4:8]) != "\x0a\x01\x02\x03" || s.Keylen != 1 || s.Key[0] != 'k' {
+		t.Fatalf("IPv4: %+v", s)
 	}
-	if decoyReached(before, &unix.TCPInfo{Total_retrans: 2, Bytes_retrans: 400}) {
-		t.Error("a retransmission carried the real bytes")
+	ip := net.ParseIP("2001:db8::1")
+	s = md5Sig(ip, nil)
+	a = (*[128]byte)(unsafe.Pointer(&s.Addr))
+	if *(*uint16)(unsafe.Pointer(&a[0])) != unix.AF_INET6 || !net.IP(a[8:24]).Equal(ip) || s.Keylen != 0 {
+		t.Fatalf("IPv6: %+v", s)
+	}
+}
+
+func TestWmemAlloc(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	raw, _ := conn.(*net.TCPConn).SyscallConn()
+	if v := wmemAlloc(raw); v < 0 {
+		t.Fatal("SO_MEMINFO is not readable")
 	}
 }
 
@@ -61,16 +89,10 @@ func decoyLoopback(t *testing.T) {
 	}
 	defer conn.Close()
 	raw, _ := conn.(*net.TCPConn).SyscallConn()
-	_ = raw.Control(func(fd uintptr) {
-		_ = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_TIMESTAMPING, decoyStampFlags)
-	})
 	if _, err := conn.Write([]byte("x")); err != nil {
 		t.Fatal(err)
 	}
-	if !waitStamp(raw) {
-		t.Fatal("no software TX timestamp on loopback")
-	}
-	if _, err := decoySend(raw, []byte("real"), []byte("fake"), decoyDrop{ttl: 64}, false); err != nil {
+	if err := decoySend(raw, nil, []byte("real"), []byte("fake"), decoyDrop{kind: dropTTL, ttl: 64}, false); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -116,15 +138,6 @@ func TestDecoySendFallsBackToVmsplice(t *testing.T) {
 	}
 }
 
-func TestDecoyDropUsable(t *testing.T) {
-	if (decoyDrop{}).usable(false) || (decoyDrop{}).usable(true) || (decoyDrop{noop: true}).usable(true) {
-		t.Error("no TTL and no IPv4 options is not a drop")
-	}
-	if !(decoyDrop{ttl: 3}).usable(true) || !(decoyDrop{noop: true}).usable(false) {
-		t.Error("a TTL or IPv4 options is a drop")
-	}
-}
-
 func TestDecoyRefusesTcpFastOpen(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -139,7 +152,7 @@ func TestDecoyRefusesTcpFastOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	if _, err := newDecoyConn(conn, &decoyOption{decoy: "example.com", drop: 5}); err == nil {
+	if _, err := newDecoyConn(conn, &decoyOption{decoy: "example.com", mode: dropTTL, ttl: 5}); err == nil {
 		t.Fatal("decoy with tcpFastOpen must be refused")
 	}
 }
@@ -180,8 +193,8 @@ func TestDecoyRetransmitsRealBytes(t *testing.T) {
 			t.Fatal(err)
 		}
 		raw, _ := conn.(*net.TCPConn).SyscallConn()
-		before, err := decoySend(raw, []byte("REAL-SNI!"), []byte("decoy-sni"), decoyDrop{ttl: 2}, false)
-		if err != nil {
+		before := tcpInfo(raw)
+		if err := decoySend(raw, nil, []byte("REAL-SNI!"), []byte("decoy-sni"), decoyDrop{kind: dropTTL, ttl: 2}, false); err != nil {
 			t.Fatal(err)
 		}
 		if b := <-got; b != "REAL-SNI!" {

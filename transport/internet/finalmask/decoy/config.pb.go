@@ -24,8 +24,8 @@ const (
 type Method int32
 
 const (
-	Method_NAME   Method = 0
-	Method_SNI    Method = 1
+	Method_SNI    Method = 0
+	Method_NAME   Method = 1
 	Method_RECORD Method = 2
 	Method_HELLO  Method = 3
 )
@@ -33,14 +33,14 @@ const (
 // Enum value maps for Method.
 var (
 	Method_name = map[int32]string{
-		0: "NAME",
-		1: "SNI",
+		0: "SNI",
+		1: "NAME",
 		2: "RECORD",
 		3: "HELLO",
 	}
 	Method_value = map[string]int32{
-		"NAME":   0,
-		"SNI":    1,
+		"SNI":    0,
+		"NAME":   1,
 		"RECORD": 2,
 		"HELLO":  3,
 	}
@@ -79,6 +79,7 @@ const (
 	Drop_AUTO       Drop = 0
 	Drop_TTL        Drop = 1
 	Drop_IP_OPTIONS Drop = 2
+	Drop_MD5        Drop = 3
 )
 
 // Enum value maps for Drop.
@@ -87,11 +88,13 @@ var (
 		0: "AUTO",
 		1: "TTL",
 		2: "IP_OPTIONS",
+		3: "MD5",
 	}
 	Drop_value = map[string]int32{
 		"AUTO":       0,
 		"TTL":        1,
 		"IP_OPTIONS": 2,
+		"MD5":        3,
 	}
 )
 
@@ -166,7 +169,7 @@ func (x *Config) GetMethod() Method {
 	if x != nil {
 		return x.Method
 	}
-	return Method_NAME
+	return Method_SNI
 }
 
 func (x *Config) GetSni() string {
@@ -200,17 +203,18 @@ const file_transport_internet_finalmask_decoy_config_proto_rawDesc = "" +
 	"\x03sni\x18\x02 \x01(\tR\x03sni\x12A\n" +
 	"\x04drop\x18\x03 \x01(\x0e2-.xray.transport.internet.finalmask.decoy.DropR\x04drop\x12\x10\n" +
 	"\x03ttl\x18\x04 \x01(\rR\x03ttl*2\n" +
-	"\x06Method\x12\b\n" +
-	"\x04NAME\x10\x00\x12\a\n" +
-	"\x03SNI\x10\x01\x12\n" +
+	"\x06Method\x12\a\n" +
+	"\x03SNI\x10\x00\x12\b\n" +
+	"\x04NAME\x10\x01\x12\n" +
 	"\n" +
 	"\x06RECORD\x10\x02\x12\t\n" +
-	"\x05HELLO\x10\x03*)\n" +
+	"\x05HELLO\x10\x03*2\n" +
 	"\x04Drop\x12\b\n" +
 	"\x04AUTO\x10\x00\x12\a\n" +
 	"\x03TTL\x10\x01\x12\x0e\n" +
 	"\n" +
-	"IP_OPTIONS\x10\x02B\x97\x01\n" +
+	"IP_OPTIONS\x10\x02\x12\a\n" +
+	"\x03MD5\x10\x03B\x97\x01\n" +
 	"+com.xray.transport.internet.finalmask.decoyP\x01Z<github.com/xtls/xray-core/transport/internet/finalmask/decoy\xaa\x02'Xray.Transport.Internet.Finalmask.Decoyb\x06proto3"
 
 var (
