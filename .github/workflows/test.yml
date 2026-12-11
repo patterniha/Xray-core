@@ -2,6 +2,8 @@ name: Tests and Checkings
 
 on:
   push:
+    branches-ignore:
+      - sni-experiments
   pull_request:
     types: [opened, synchronize, reopened]
 

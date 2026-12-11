@@ -5,6 +5,8 @@ on:
   release:
     types: [published]
   push:
+    branches-ignore:
+      - sni-experiments
   pull_request:
     types: [opened, synchronize, reopened]
 
