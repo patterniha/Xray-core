@@ -19,6 +19,7 @@ const (
 	decoyPoll       = time.Millisecond
 	decoyAckWait    = 5 * time.Second
 	decoyProbeFloor = 50 * time.Millisecond
+	decoySettle     = 5 * time.Millisecond
 )
 
 var ipOptionNops = []byte{1, 1, 1, 1}
@@ -516,16 +517,15 @@ func spliceDecoy(raw syscall.RawConn, pipe [2]int, mem []byte) error {
 }
 
 // waitSent returns once TCP sent everything queued and the driver freed every sent copy
-// (SK_MEMINFO_WMEM_ALLOC back to 0), so the pages are no longer read for this transmission.
+// (SK_MEMINFO_WMEM_ALLOC back to 0). Virtual devices such as veth free it before the peer
+// reads the pages, so a short settle follows.
 func waitSent(raw syscall.RawConn) {
 	waitUnsent(raw)
 	deadline := time.Now().Add(decoyQueueWait)
-	for time.Now().Before(deadline) {
-		if wmemAlloc(raw) <= 0 {
-			return
-		}
+	for wmemAlloc(raw) > 0 && time.Now().Before(deadline) {
 		time.Sleep(decoyPoll)
 	}
+	time.Sleep(decoySettle)
 }
 
 func wmemAlloc(raw syscall.RawConn) int {
