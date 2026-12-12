@@ -76,3 +76,59 @@ func TestDecoyMaskInFinalMask(t *testing.T) {
 		t.Fatalf("got %#v", instance)
 	}
 }
+
+func TestMirageSNIBuild(t *testing.T) {
+	cases := []struct {
+		json string
+		want *decoy.Config
+	}{
+		{`{"decoy_sni":"chatgpt.com"}`, &decoy.Config{Method: decoy.Method_HELLO, Sni: "chatgpt.com", Drop: decoy.Drop_AUTO}},
+		{`{"decoy_sni":"chatgpt.com","ttl":"auto","noop":true}`, &decoy.Config{Method: decoy.Method_HELLO, Sni: "chatgpt.com", Drop: decoy.Drop_AUTO, NoopFallback: true}},
+		{`{"decoy_sni":"chatgpt.com","ttl":16}`, &decoy.Config{Method: decoy.Method_HELLO, Sni: "chatgpt.com", Drop: decoy.Drop_TTL, Ttl: 16}},
+	}
+	for _, c := range cases {
+		var mask MirageSNI
+		if err := json.Unmarshal([]byte(c.json), &mask); err != nil {
+			t.Fatal(err)
+		}
+		built, err := mask.Build()
+		if err != nil {
+			t.Fatalf("%s: %v", c.json, err)
+		}
+		got := built.(*decoy.Config)
+		if got.Method != c.want.Method || got.Sni != c.want.Sni || got.Drop != c.want.Drop || got.Ttl != c.want.Ttl || got.NoopFallback != c.want.NoopFallback {
+			t.Fatalf("%s: got %v", c.json, got)
+		}
+	}
+	for _, s := range []string{
+		`{}`,
+		`{"ttl":"auto"}`,
+		`{"decoy_sni":"chat gpt.com"}`,
+		`{"decoy_sni":"chatgpt.com","ttl":0}`,
+		`{"decoy_sni":"chatgpt.com","ttl":256}`,
+		`{"decoy_sni":"chatgpt.com","ttl":"fast"}`,
+		`{"decoy_sni":"chatgpt.com","ttl":16,"noop":true}`,
+	} {
+		var mask MirageSNI
+		if err := json.Unmarshal([]byte(s), &mask); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mask.Build(); err == nil {
+			t.Errorf("%s must be refused", s)
+		}
+	}
+	var config StreamConfig
+	if err := json.Unmarshal([]byte(`{"finalmask":{"tcp":[{"type":"mirage-sni","settings":{"decoy_sni":"chatgpt.com"}}]}}`), &config); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := config.Build(); err != nil {
+		t.Fatal(err)
+	}
+	var gone StreamConfig
+	if err := json.Unmarshal([]byte(`{"finalmask":{"tcp":[{"type":"sni-ttl-noop","settings":{"fake_sni":"chatgpt.com"}}]}}`), &gone); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gone.Build(); err == nil {
+		t.Fatal("sni-ttl-noop must be refused")
+	}
+}
