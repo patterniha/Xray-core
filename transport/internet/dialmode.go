@@ -25,7 +25,8 @@ const dialModeSeparator = ";"
 // reaches the peer about a round trip after the previous urgent byte, never before it: the
 // peer keeps one urgent mark, and a newer one that arrives before its program has read up
 // to the older byte leaves that byte in the stream. The fragment pieces of a ClientHello,
-// for example, then go out about a round trip apart.
+// for example, then go out about a round trip apart. The acknowledgment is checked every
+// 30 ms; when it hasn't come after 5 s, the write fails.
 //
 // The "ttl" options send each of the first writes with its own IP TTL (the hop limit, for
 // IPv6), using the i-th listed value (1..255) for the i-th write. The TTL goes back to the

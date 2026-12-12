@@ -168,19 +168,30 @@ func (c *dialModeConn) writeOOB(raw syscall.RawConn, p []byte, oobByte byte) (in
 // acknowledgment the newer byte arrives about a round trip after the older one, which is
 // enough unless the program is further behind than that.
 //
-// The wait has no time limit of its own. It fails when the write deadline passes or the conn
-// is closed, and it ends at once where the stack can't tell or when the connection is no
-// longer established (the send then reports the error).
+// It checks every 30 ms, for at most 5 s: without the acknowledgment by then, the peer or the
+// path has stopped answering, and it fails. It also fails when the write deadline passes or
+// the conn is closed, and it ends at once where the stack can't tell or when the connection
+// is no longer established (the send then reports the error).
 func (c *dialModeConn) waitAcked(raw syscall.RawConn) error {
+	const interval, limit = 30 * time.Millisecond, 5 * time.Second
+	end := time.Now().Add(limit)
 	for {
 		acked, err := allAcked(raw, c.sent)
 		if err != nil || acked {
 			return err
 		}
-		if d := c.writeDeadline.Load(); d != 0 && time.Now().UnixNano() >= d {
-			return os.ErrDeadlineExceeded
+		now := time.Now()
+		sleep := min(interval, end.Sub(now))
+		if d := c.writeDeadline.Load(); d != 0 {
+			if now.UnixNano() >= d {
+				return os.ErrDeadlineExceeded
+			}
+			sleep = min(sleep, time.Duration(d-now.UnixNano()))
 		}
-		time.Sleep(time.Millisecond)
+		if sleep <= 0 { // the limit has passed
+			return errors.New("dialMode oob: no acknowledgment from the peer in ", limit)
+		}
+		time.Sleep(sleep)
 	}
 }
 
