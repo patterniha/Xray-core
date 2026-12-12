@@ -7,11 +7,14 @@ import (
 	"io"
 	"net"
 	"os"
+	"slices"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 	"unsafe"
 
+	"github.com/xtls/xray-core/transport/internet"
 	"golang.org/x/sys/unix"
 )
 
@@ -50,7 +53,7 @@ func loopbackConn(t *testing.T, d *net.Dialer) (net.Listener, net.Conn, syscall.
 
 func TestMeasureHopLoopback(t *testing.T) {
 	ln, _, raw := loopbackConn(t, &net.Dialer{})
-	if hop := measureHop(raw, ln.Addr().(*net.TCPAddr), false); hop != 1 {
+	if hop := measureHop(context.Background(), raw, ln.Addr().(*net.TCPAddr), false); hop != 1 {
 		t.Fatalf("got hop %d, want 1", hop)
 	}
 }
@@ -72,14 +75,40 @@ func TestMeasureHopClosesEverySocket(t *testing.T) {
 	refused := closed.Addr().(*net.TCPAddr)
 	closed.Close()
 	before := openFDs(t)
-	if hop := measureHop(raw, refused, false); hop != 0 {
+	if hop := measureHop(context.Background(), raw, refused, false); hop != 0 {
 		t.Fatalf("a closed port: got hop %d, want 0", hop)
 	}
-	if hop := measureHop(raw, ln.Addr().(*net.TCPAddr), false); hop != 1 {
+	if hop := measureHop(context.Background(), raw, ln.Addr().(*net.TCPAddr), false); hop != 1 {
 		t.Fatalf("got hop %d, want 1", hop)
 	}
 	if after := openFDs(t); after != before {
 		t.Fatalf("%d fds open before, %d after", before, after)
+	}
+}
+
+func TestMeasureHopRunsTheDialerControllers(t *testing.T) {
+	internet.ControllersLock.Lock()
+	old := internet.Controllers
+	var probes atomic.Int32
+	internet.Controllers = append(slices.Clone(old), func(network, address string, c syscall.RawConn) error {
+		return c.Control(func(fd uintptr) {
+			if network == "tcp4" && fd > 0 {
+				probes.Add(1)
+			}
+		})
+	})
+	internet.ControllersLock.Unlock()
+	defer func() {
+		internet.ControllersLock.Lock()
+		internet.Controllers = old
+		internet.ControllersLock.Unlock()
+	}()
+	ln, _, raw := loopbackConn(t, &net.Dialer{})
+	if hop := measureHop(context.Background(), raw, ln.Addr().(*net.TCPAddr), false); hop != 1 {
+		t.Fatalf("got hop %d, want 1", hop)
+	}
+	if probes.Load() != hopMost*hopTries {
+		t.Fatalf("the controllers saw %d probes, want %d", probes.Load(), hopMost*hopTries)
 	}
 }
 
@@ -106,7 +135,7 @@ func TestMeasureHopCopiesSocketRoute(t *testing.T) {
 			t.Errorf("probe %d: mark %#x, device %q, local %+v", probes, mark, dev, sa)
 		}
 	}
-	if hop := measureHop(raw, ln.Addr().(*net.TCPAddr), false); hop != 1 {
+	if hop := measureHop(context.Background(), raw, ln.Addr().(*net.TCPAddr), false); hop != 1 {
 		t.Fatalf("got hop %d, want 1", hop)
 	}
 	if probes != hopMost*hopTries {
@@ -139,12 +168,74 @@ func TestVerdict(t *testing.T) {
 		case "silent":
 			defer s.Close()
 		}
-		(&decoyConn{Conn: conn, ctx: context.Background(), key: "k"}).verdict(raw, before, before)
+		(&decoyConn{Conn: conn, ctx: context.Background(), key: "k", used: 17}).verdict(raw, before, before)
 		e := ttls.m["k"]
 		// data resets the fails; a reset, a close or silence is the 2nd fail, which expires the entry early
 		early := e != nil && !e.until.After(e.at.Add(ttlRetry))
 		if server == "data" && (e == nil || e.fails != 0 || early) || server != "data" && !early {
 			t.Fatalf("server %s: entry %+v", server, e)
+		}
+	}
+}
+
+// The decoy reached the server, the server answered it, and the client closed at once: the
+// watch must still see it, from the TCP_INFO Close read.
+func TestWatchSeesAReachBehindAQuickClose(t *testing.T) {
+	defer func(old *ttlCache) { ttls = old }(ttls)
+	ttls = newTTLCache()
+	ttls.m["k"] = &ttlEntry{hop: 19, margin: ttlMargin, at: time.Now(), until: time.Now().Add(ttlLifetime)}
+	ln, conn, raw := loopbackConn(t, &net.Dialer{})
+	s, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	c := &decoyConn{Conn: conn, opt: &decoyOption{mode: dropAuto}, ctx: context.Background(), key: "k", used: 17, end: 5}
+	before := tcpInfo(raw)
+	if _, err := conn.Write([]byte("decoy")); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 16)
+	if _, err := s.Read(buf); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Write([]byte("answer to the decoy")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Read(buf); err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+	c.watchDecoy(raw, before, decoyDrop{kind: dropTTL, ttl: 17}, 5)
+	if e := ttls.m["k"]; e.ttl() != 16 || e.fails != 0 {
+		t.Fatalf("a reach seen at the close must lower the TTL and not count as a failure: TTL %d, fails %d", e.ttl(), e.fails)
+	}
+}
+
+// What Close read last decides: the decoy is acked when the stream is acked up to its end,
+// whatever was written after it (the client's alert) and whether the peer reset since.
+func TestWatchJudgesByTheDecoyBytes(t *testing.T) {
+	defer func(old *ttlCache) { ttls = old }(ttls)
+	before := &unix.TCPInfo{Bytes_acked: 1, Bytes_received: 1}
+	for _, c := range []struct {
+		name    string
+		closing unix.TCPInfo
+		want    int
+	}{
+		{"decoy acked, an alert still unacked", unix.TCPInfo{Bytes_acked: 1581, Unacked: 1, Bytes_received: 2800, State: unix.BPF_TCP_ESTABLISHED}, 16},
+		{"decoy acked, then reset by the peer", unix.TCPInfo{Bytes_acked: 1581, Bytes_received: 2800, State: unix.BPF_TCP_CLOSE}, 16},
+		{"decoy resent, then acked", unix.TCPInfo{Bytes_acked: 1581, Total_retrans: 1, Bytes_retrans: 292, Bytes_received: 2800, State: unix.BPF_TCP_ESTABLISHED}, 17},
+		{"only a part of the decoy acked", unix.TCPInfo{Bytes_acked: 101, Unacked: 1, State: unix.BPF_TCP_ESTABLISHED}, 17},
+	} {
+		ttls = newTTLCache()
+		ttls.m["k"] = &ttlEntry{hop: 19, margin: ttlMargin, at: time.Now(), until: time.Now().Add(ttlLifetime)}
+		_, conn, raw := loopbackConn(t, &net.Dialer{})
+		conn.Close()
+		d := &decoyConn{Conn: conn, opt: &decoyOption{mode: dropAuto}, ctx: context.Background(), key: "k", used: 17, end: 292}
+		d.closing.Store(&c.closing)
+		d.watchDecoy(raw, before, decoyDrop{kind: dropTTL, ttl: 17}, 292)
+		if got := ttls.m["k"].ttl(); got != c.want {
+			t.Errorf("%s: TTL %d, want %d", c.name, got, c.want)
 		}
 	}
 }
@@ -165,7 +256,7 @@ func TestReadSpotsAnAnsweredDecoy(t *testing.T) {
 		ttls = newTTLCache()
 		ttls.m["k"] = &ttlEntry{hop: 19, margin: ttlMargin, at: time.Now(), until: time.Now().Add(ttlLifetime)}
 		client, server := net.Pipe()
-		conn := &decoyConn{Conn: client, ctx: context.Background(), key: "k"}
+		conn := &decoyConn{Conn: client, ctx: context.Background(), key: "k", used: 17}
 		sid := helloSessionID(hello(2))
 		conn.sid.Store(&sid)
 		// the answer is written on another goroutine than the one reading, as a proxy does

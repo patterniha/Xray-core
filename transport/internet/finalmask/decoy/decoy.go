@@ -331,7 +331,7 @@ func buildDecoyPlan(data []byte, o *decoyOption) (plan decoyPlan, ok bool, err e
 		}
 		framed := tlsRecordSplit(data, len(decoy))
 		if framed == nil {
-			return nameOnly("name (hello: the ClientHello is not longer than the decoy)"), true, nil
+			return nameOnly("name (hello: the ClientHello is not whole in the first write, or not longer than the decoy)"), true, nil
 		}
 		n := len(decoy)
 		return decoyPlan{real: framed[:n], decoy: decoy, tail: framed[n:], how: "hello"}, true, nil

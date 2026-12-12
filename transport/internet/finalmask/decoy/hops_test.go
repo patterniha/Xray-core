@@ -80,12 +80,12 @@ func TestDecoyTTLReachedStepsDownThenGivesUp(t *testing.T) {
 	if got := c.decoyTTL("k", measure); got != 10 {
 		t.Fatalf("got %d", got)
 	}
-	c.reached("k")
+	c.reached("k", c.m["k"].ttl())
 	if got := c.decoyTTL("k", measure); got != 9 {
 		t.Fatalf("after a reach: got %d", got)
 	}
 	for i := 0; i < 6; i++ {
-		c.reached("k")
+		c.reached("k", c.m["k"].ttl())
 	}
 	if got := c.decoyTTL("k", measure); got != 4 {
 		t.Fatalf("margin capped at %d: got %d", ttlMaxMargin, got)
@@ -106,13 +106,13 @@ func TestDecoyTTLFailsInvalidate(t *testing.T) {
 	var calls atomic.Int32
 	measure := fakeHop(19, &calls)
 	c.decoyTTL("k", measure)
-	c.failed("k")
+	c.failed("k", c.m["k"].ttl())
 	c.worked("k")
-	c.failed("k")
+	c.failed("k", c.m["k"].ttl())
 	if c.decoyTTL("k", measure); calls.Load() != 1 {
 		t.Fatalf("a success between two fails must keep the entry, measured %d times", calls.Load())
 	}
-	c.failed("k")
+	c.failed("k", c.m["k"].ttl())
 	if c.decoyTTL("k", measure); calls.Load() != 1 {
 		t.Fatalf("no re-measure within %v of the last one, measured %d times", ttlRetry, calls.Load())
 	}
@@ -120,7 +120,7 @@ func TestDecoyTTLFailsInvalidate(t *testing.T) {
 	if got := c.decoyTTL("k", measure); got != 17 || calls.Load() != 2 {
 		t.Fatalf("two fails in a row must re-measure: got %d, measured %d times", got, calls.Load())
 	}
-	c.reached("k")
+	c.reached("k", c.m["k"].ttl())
 	now = now.Add(ttlLifetime + time.Second)
 	if got := c.decoyTTL("k", measure); got != 16 || calls.Load() != 3 {
 		t.Fatalf("a re-measure keeps the margin a reach raised: got %d, measured %d times", got, calls.Load())
@@ -133,17 +133,17 @@ func TestDecoyTTLFailsTakeBackTheMargin(t *testing.T) {
 	measure := fakeHop(12, &calls)
 	c.decoyTTL("k", measure)
 	for i := 0; i < 6; i++ {
-		c.reached("k")
+		c.reached("k", c.m["k"].ttl())
 	}
 	for want := 5; want <= 10; want++ {
-		c.failed("k")
-		c.failed("k")
+		c.failed("k", c.m["k"].ttl())
+		c.failed("k", c.m["k"].ttl())
 		if got := c.m["k"].ttl(); got != want {
 			t.Fatalf("two fails take back one step of the margin: got %d, want %d", got, want)
 		}
 	}
-	c.failed("k")
-	c.failed("k")
+	c.failed("k", c.m["k"].ttl())
+	c.failed("k", c.m["k"].ttl())
 	if got := c.m["k"].ttl(); got != 10 {
 		t.Fatalf("the margin never drops below %d: got TTL %d", ttlMargin, got)
 	}
