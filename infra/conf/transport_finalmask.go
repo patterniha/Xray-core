@@ -376,9 +376,7 @@ func (c *MirageSNI) Build() (proto.Message, error) {
 	return config, nil
 }
 
-// validDecoyName: a host name TLS puts in the server_name extension as given. crypto/tls
-// sends no name for an IP address and trims a trailing dot, so a decoy ClientHello for
-// either would show the middlebox no name, or another one.
+// validDecoyName: crypto/tls sends no SNI for an IP address and trims a trailing dot.
 func validDecoyName(name string) bool {
 	if name == "" || len(name) > 253 || net.ParseIP(name) != nil {
 		return false

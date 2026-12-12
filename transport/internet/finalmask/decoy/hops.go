@@ -9,7 +9,8 @@ import (
 )
 
 const (
-	ttlLifetime = 10 * time.Minute
+	// no timer re-measure in practice: two failures or a reach re-measure sooner
+	ttlLifetime = 6 * time.Hour
 	// a path is measured again after this long at the earliest: when the measurement found
 	// no hop, or after ttlFailLimit failed connections
 	ttlRetry     = 30 * time.Second
@@ -149,9 +150,8 @@ func (c *ttlCache) settled(key string) *ttlEntry {
 	return nil
 }
 
-// reached: the decoy sent with TTL used got to the server, so the next TTL is below used.
-// Connections that used the same TTL count once, and the TTL stays 1 or more: with no
-// decoy nothing could lower the margin again.
+// reached: TTL used got to the server, so go below it. The same TTL counts once, and the
+// TTL stays 1 or more: with no decoy nothing could lower the margin again.
 func (c *ttlCache) reached(key string, used int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -163,9 +163,7 @@ func (c *ttlCache) reached(key string, used int) {
 // failed: the connection died or stayed silent after the decoy. The second one in a row
 // expires the entry ttlRetry after its measurement, and takes back one step of a margin
 // reaches raised: a TTL below the middlebox fails the same way, and nothing else raises it.
-//
-// A connection that used another TTL than the current one (sent before a re-measure or a
-// reach) says nothing about the current one.
+// A connection that used another TTL than the current one is ignored.
 func (c *ttlCache) failed(key string, used int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

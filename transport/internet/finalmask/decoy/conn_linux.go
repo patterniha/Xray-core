@@ -46,8 +46,7 @@ type decoyConn struct {
 	ctx  context.Context
 	// started: the first Write was taken
 	started atomic.Bool
-	// used is the TTL of the decoy (0: another drop), end its last byte in the stream,
-	// sent the time it went out; set before the watcher starts and before sid
+	// the decoy's TTL (0: another drop), its last stream byte, its send time
 	used, end int
 	sent      time.Time
 	key       string
@@ -55,8 +54,7 @@ type decoyConn struct {
 	// atomic because a proxy may Read on another goroutine than it Writes
 	sid      atomic.Pointer[[]byte]
 	reported atomic.Bool
-	// closing is the TCP_INFO Close read last: the fd tells nothing once it is closed, and a
-	// client whose handshake the decoy broke closes within a few ms of the server's answer
+	// closing is the TCP_INFO Close read last: a closed fd tells nothing
 	closing atomic.Pointer[unix.TCPInfo]
 }
 
@@ -124,7 +122,7 @@ func (c *decoyConn) SyscallConn() (syscall.RawConn, error) {
 
 func (c *decoyConn) Close() error {
 	if sc, ok := c.Conn.(syscall.Conn); ok {
-		// not on a second Close: the fd is closed then, and nil would wipe what the first read
+		// a second Close reads nil: keep what the first read
 		if raw, err := sc.SyscallConn(); err == nil {
 			if info := tcpInfo(raw); info != nil {
 				c.closing.Store(info)
@@ -275,10 +273,8 @@ func classify(before, after *unix.TCPInfo) outcome {
 	return outcomeDropped
 }
 
-// watchDecoy waits until the server acked the stream up to c.end, the last decoy byte counted
-// from before, and tells from the retransmit counters whether it acked the decoy itself.
-// Bytes later in the stream may still be unacked then: a client whose handshake the decoy
-// broke sends an alert and closes.
+// watchDecoy waits until the stream is acked up to c.end; no retransmit by then means the
+// server acked the decoy itself. Later bytes (a client's alert) may still be unacked.
 func (c *decoyConn) watchDecoy(raw syscall.RawConn, before *unix.TCPInfo, drop decoyDrop, n int) {
 	if before == nil {
 		return
@@ -339,8 +335,7 @@ func (c *decoyConn) verdict(raw syscall.RawConn, before, info *unix.TCPInfo) {
 				// the decoy reached the server: the margin already took it
 				return
 			}
-			// our own close before any answer says nothing about the TTL, unless the server had
-			// not even acked the ClientHello for a second: that is a silent drop
+			// our own close says nothing, unless the ClientHello stayed unacked for a second
 			if gone && got == 0 && info != nil && info.State == unix.BPF_TCP_ESTABLISHED &&
 				(info.Bytes_acked-before.Bytes_acked >= uint64(c.end) || time.Since(c.sent) < time.Second) {
 				return
@@ -359,8 +354,7 @@ func (c *decoyConn) verdict(raw syscall.RawConn, before, info *unix.TCPInfo) {
 // hopSocketHook sees every probe socket before its connect; tests only.
 var hopSocketHook func(fd int)
 
-// probeFD lets the registered dialer controllers set up a probe socket as they do the real
-// one: on Android that is where an embedder protects its sockets from the VPN.
+// probeFD gives a probe socket to the dialer controllers (Android: VPN protect).
 type probeFD int
 
 func (p probeFD) Control(f func(fd uintptr)) error { f(uintptr(p)); return nil }
@@ -432,10 +426,10 @@ func measureHop(ctx context.Context, raw syscall.RawConn, remote *net.TCPAddr, i
 				return 0
 			}
 		}
-		// a controller may have marked it already, with a privilege this process lacks
+		// a controller may have marked it already
 		if got, _ := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_MARK); got != mark {
 			if err = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_MARK, mark); err != nil {
-				// a mark set by a privileged helper: an unmarked probe could take another route
+				// an unmarked probe could take another route
 				errors.LogWarning(ctx, "finalmask decoy: can't copy the socket mark ", mark, " to the hop probes (", err, "), the hop can't be measured: set a fixed ttl")
 			}
 		}
@@ -579,8 +573,7 @@ func withDrop(raw syscall.RawConn, addr *net.TCPAddr, drop decoyDrop, ipv6 bool,
 	if ctlErr != nil {
 		return errors.New("finalmask decoy: failed to set up ", drop).Base(ctlErr)
 	}
-	// restored right after send returns: send has swapped the real bytes in, and a
-	// retransmit or loss probe from here on must carry them with the normal TTL
+	// restore at once: a retransmit must carry the swapped-in real bytes with the normal TTL
 	sendErr := send()
 	var rerr error
 	if err := raw.Control(func(fd uintptr) { rerr = drop.restore(int(fd), ip, ipv6, st) }); err != nil {
@@ -609,8 +602,7 @@ func decoySend(raw syscall.RawConn, addr *net.TCPAddr, real, decoy []byte, drop 
 			return err
 		}
 		if !waitSent(raw) {
-			// still queued on this host: overwritten now, the real bytes would leave in the
-			// decoy's packet, with its TTL
+			// still queued: overwritten now, the real bytes would leave with the decoy's TTL
 			return errors.New("finalmask decoy: the decoy was not sent within ", decoyQueueWait, ", connection closed")
 		}
 		copy(buf.mem, real)
