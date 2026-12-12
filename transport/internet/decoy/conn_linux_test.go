@@ -7,14 +7,12 @@ import (
 	"io"
 	"net"
 	"os"
-	"slices"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 	"unsafe"
 
-	"github.com/xtls/xray-core/transport/internet"
 	"golang.org/x/sys/unix"
 )
 
@@ -53,7 +51,7 @@ func loopbackConn(t *testing.T, d *net.Dialer) (net.Listener, net.Conn, syscall.
 
 func TestMeasureHopLoopback(t *testing.T) {
 	ln, _, raw := loopbackConn(t, &net.Dialer{})
-	if hop := measureHop(context.Background(), raw, ln.Addr().(*net.TCPAddr), false); hop != 1 {
+	if hop := measureHop(context.Background(), raw, ln.Addr().(*net.TCPAddr), false, nil); hop != 1 {
 		t.Fatalf("got hop %d, want 1", hop)
 	}
 }
@@ -75,10 +73,10 @@ func TestMeasureHopClosesEverySocket(t *testing.T) {
 	refused := closed.Addr().(*net.TCPAddr)
 	closed.Close()
 	before := openFDs(t)
-	if hop := measureHop(context.Background(), raw, refused, false); hop != 0 {
+	if hop := measureHop(context.Background(), raw, refused, false, nil); hop != 0 {
 		t.Fatalf("a closed port: got hop %d, want 0", hop)
 	}
-	if hop := measureHop(context.Background(), raw, ln.Addr().(*net.TCPAddr), false); hop != 1 {
+	if hop := measureHop(context.Background(), raw, ln.Addr().(*net.TCPAddr), false, nil); hop != 1 {
 		t.Fatalf("got hop %d, want 1", hop)
 	}
 	if after := openFDs(t); after != before {
@@ -87,24 +85,16 @@ func TestMeasureHopClosesEverySocket(t *testing.T) {
 }
 
 func TestMeasureHopRunsTheDialerControllers(t *testing.T) {
-	internet.ControllersLock.Lock()
-	old := internet.Controllers
 	var probes atomic.Int32
-	internet.Controllers = append(slices.Clone(old), func(network, address string, c syscall.RawConn) error {
+	controllers := []Controller{func(network, address string, c syscall.RawConn) error {
 		return c.Control(func(fd uintptr) {
 			if network == "tcp4" && fd > 0 {
 				probes.Add(1)
 			}
 		})
-	})
-	internet.ControllersLock.Unlock()
-	defer func() {
-		internet.ControllersLock.Lock()
-		internet.Controllers = old
-		internet.ControllersLock.Unlock()
-	}()
+	}}
 	ln, _, raw := loopbackConn(t, &net.Dialer{})
-	if hop := measureHop(context.Background(), raw, ln.Addr().(*net.TCPAddr), false); hop != 1 {
+	if hop := measureHop(context.Background(), raw, ln.Addr().(*net.TCPAddr), false, controllers); hop != 1 {
 		t.Fatalf("got hop %d, want 1", hop)
 	}
 	if probes.Load() != hopMost*hopTries {
@@ -135,7 +125,7 @@ func TestMeasureHopCopiesSocketRoute(t *testing.T) {
 			t.Errorf("probe %d: mark %#x, device %q, local %+v", probes, mark, dev, sa)
 		}
 	}
-	if hop := measureHop(context.Background(), raw, ln.Addr().(*net.TCPAddr), false); hop != 1 {
+	if hop := measureHop(context.Background(), raw, ln.Addr().(*net.TCPAddr), false, nil); hop != 1 {
 		t.Fatalf("got hop %d, want 1", hop)
 	}
 	if probes != hopMost*hopTries {

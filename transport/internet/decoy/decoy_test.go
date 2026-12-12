@@ -162,3 +162,57 @@ func TestBuildDecoyPlan(t *testing.T) {
 		t.Fatal("data without a server name must go out unchanged")
 	}
 }
+
+func TestDecoyHelloIsFreshPerConnection(t *testing.T) {
+	a, err := freshHello("fresh.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := freshHello("fresh.example.com")
+	wellFormed(t, a)
+	wellFormed(t, b)
+	if nameOf(t, a) != "fresh.example.com" || len(a) != len(b) {
+		t.Fatalf("name %q, lengths %d and %d", nameOf(t, a), len(a), len(b))
+	}
+	random := func(h []byte) []byte { return h[tlsRecordHeader+tlsHandshakeHeader+2 : tlsSessionIDAt] }
+	if bytes.Equal(random(a), random(b)) || bytes.Equal(helloSessionID(a), helloSessionID(b)) {
+		t.Fatal("two decoys share their random or their session ID")
+	}
+	differ := 0
+	for i := range a {
+		if a[i] != b[i] {
+			differ++
+		}
+	}
+	// random 32, session ID 32, X25519 key 32: about 96 bytes, never the framing
+	if differ < 70 || differ > 96 {
+		t.Fatalf("%d bytes differ between two decoys, want the 96 random ones", differ)
+	}
+}
+
+func TestParse(t *testing.T) {
+	for _, c := range []struct {
+		spec string
+		want decoyOption
+	}{
+		{"auto.chatgpt.com", decoyOption{method: decoyHello, decoy: "chatgpt.com"}},
+		{"17.a.b.example.com", decoyOption{method: decoyHello, mode: dropTTL, ttl: 17, decoy: "a.b.example.com"}},
+		{"auto-ipopt.chatgpt.com", decoyOption{method: decoyHello, noopFallback: true, decoy: "chatgpt.com"}},
+		{"sni.md5.chatgpt.com", decoyOption{method: decoySNI, mode: dropMD5, decoy: "chatgpt.com"}},
+		{"record.ipopt.chatgpt.com", decoyOption{method: decoyRecord, mode: dropOptions, decoy: "chatgpt.com"}},
+		{"name.255.chatgpt.com", decoyOption{method: decoyName, mode: dropTTL, ttl: 255, decoy: "chatgpt.com"}},
+		{"hello.auto.hello.com", decoyOption{method: decoyHello, decoy: "hello.com"}},
+		// a name that starts like a method or a drop is still a name, after the drop
+		{"auto.sni.md5.example.com", decoyOption{method: decoyHello, decoy: "sni.md5.example.com"}},
+	} {
+		got, ok := Parse(c.spec)
+		if !ok || got.method != c.want.method || got.mode != c.want.mode || got.ttl != c.want.ttl || got.noopFallback != c.want.noopFallback || got.decoy != c.want.decoy {
+			t.Errorf("%s: got %+v, %v", c.spec, got, ok)
+		}
+	}
+	for _, bad := range []string{"", "auto", "auto.", "chatgpt.com", "0.a.com", "256.a.com", "fast.a.com", "sni.a.com", "sni", "auto.1.2.3.4", "auto.a.com.", "auto.a b.com", "md5", "HELLO.auto.a.com"} {
+		if _, ok := Parse(bad); ok {
+			t.Errorf("%q must be refused", bad)
+		}
+	}
+}

@@ -8,5 +8,5 @@ import (
 )
 
 func newDecoyConn(net.Conn, *decoyOption) (net.Conn, error) {
-	return nil, errors.New("finalmask decoy works only on Linux and Android")
+	return nil, errors.New("Spoof222 works only on Linux and Android")
 }

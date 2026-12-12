@@ -4,7 +4,6 @@ package decoy
 
 import (
 	"bufio"
-	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -23,9 +22,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/transport/internet"
-	"github.com/xtls/xray-core/transport/internet/finalmask"
 	"golang.org/x/sys/unix"
 )
 
@@ -272,7 +268,7 @@ func TestDecoyLab(t *testing.T) {
 			if !strings.Contains(b, "server hop 4 ") || !strings.Contains(b, "sent with TTL 2") {
 				t.Fatalf("%s: want the measured hop 4 and TTL 2 in\n%s", name, b)
 			}
-			_, hop, _ := strings.Cut(b, "finalmask decoy: server hop")
+			_, hop, _ := strings.Cut(b, "Spoof222: server hop")
 			hop, _, _ = strings.Cut(hop, "\n")
 			t.Log(name, ": server hop", hop)
 		}
@@ -345,23 +341,28 @@ func labClient(t *testing.T, dialMode string) {
 	if os.Getenv("XRAY_DECOY_LAB_NOMEMFD") == "1" {
 		decoyMemfdCreate = func(string, int) (int, error) { return -1, unix.EPERM }
 	}
-	dest := net.TCPDestination(net.ParseAddress(os.Getenv("XRAY_DECOY_LAB_ADDR")), 443)
-	dialTCP := func(ctx context.Context, dest net.Destination) (net.Conn, error) {
-		return internet.DialSystem(ctx, dest, nil)
+	// the engine's options, as the scenarios of TestDecoyLab write them
+	var mode struct {
+		Method, Drop, TTL int
+		SNI               string
+		NoopFallback      bool `json:"noop_fallback"`
 	}
-	var masks []finalmask.TCPMask
 	if dialMode != "" {
-		var config Config
-		if err := json.Unmarshal([]byte(dialMode), &config); err != nil {
+		if err := json.Unmarshal([]byte(dialMode), &mode); err != nil {
 			t.Fatal(err)
 		}
-		masks = append(masks, &config)
 	}
+	opt := &decoyOption{method: decoyMethod(mode.Method), decoy: mode.SNI, mode: dropMode(mode.Drop), ttl: mode.TTL, noopFallback: mode.NoopFallback}
 	conns, _ := strconv.Atoi(os.Getenv("XRAY_DECOY_LAB_CONNS"))
 	for i := 0; i < max(conns, 1); i++ {
-		conn, err := finalmask.NewFinalMask(masks, nil, dialTCP, nil, nil, nil).DialTCP(context.Background(), dest)
+		conn, err := gonet.Dial("tcp", gonet.JoinHostPort(os.Getenv("XRAY_DECOY_LAB_ADDR"), "443"))
 		if err != nil {
 			t.Fatal(err)
+		}
+		if dialMode != "" {
+			if conn, err = newDecoyConn(conn, opt); err != nil {
+				t.Fatal(err)
+			}
 		}
 		c := tls.Client(conn, &tls.Config{ServerName: labBlocked, InsecureSkipVerify: true})
 		_ = c.SetDeadline(time.Now().Add(5 * time.Second))

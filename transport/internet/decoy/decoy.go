@@ -6,6 +6,10 @@ import (
 	"encoding/binary"
 	"io"
 	gonet "net"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/xtls/xray-core/common/errors"
@@ -35,6 +39,73 @@ type decoyOption struct {
 	mode         dropMode
 	ttl          int
 	noopFallback bool
+	// controllers set up the hop probe sockets as the dialer set up the real one
+	controllers []Controller
+}
+
+// Controller is a dialer controller, as net.Dialer.Control takes it.
+type Controller = func(network, address string, c syscall.RawConn) error
+
+// Option is a parsed "Spoof222" dialMode option.
+type Option = decoyOption
+
+var (
+	methodNames = map[string]decoyMethod{"hello": decoyHello, "sni": decoySNI, "record": decoyRecord, "name": decoyName}
+	dropNames   = map[string]dropMode{"auto": dropAuto, "auto-ipopt": dropAuto, "ipopt": dropOptions, "md5": dropMD5}
+)
+
+// Parse reads what follows "Spoof222." in a dialMode: "[<method>.]<drop>.<name>".
+//   - method, how the decoy is built: hello (default, a separate small ClientHello), sni and
+//     record (the real ClientHello renamed), name (the SNI bytes only)
+//   - drop, how the decoy dies before the server: auto (a TTL measured per server),
+//     auto-ipopt (auto, or IPv4 options when no TTL can work), 1..255 (that TTL), ipopt
+//     (IPv4 options), md5 (a TCP MD5 signature)
+//   - name: the decoy SNI
+func Parse(spec string) (*Option, bool) {
+	o := &Option{method: decoyHello}
+	word, rest, _ := strings.Cut(spec, ".")
+	if m, ok := methodNames[word]; ok {
+		o.method = m
+		word, rest, _ = strings.Cut(rest, ".")
+	}
+	if mode, ok := dropNames[word]; ok {
+		o.mode, o.noopFallback = mode, word == "auto-ipopt"
+	} else if ttl, err := strconv.Atoi(word); err == nil && ttl >= 1 && ttl <= 255 {
+		o.mode, o.ttl = dropTTL, ttl
+	} else {
+		return nil, false
+	}
+	if o.decoy = rest; !ValidName(rest) {
+		return nil, false
+	}
+	return o, true
+}
+
+// NewConn wraps a dialed TCP connection: before its first write, a TLS ClientHello, the
+// decoy that opt describes goes out and dies before the server; the kernel's retransmission
+// carries the real bytes. controllers set up the hop probe sockets as the dialer did conn.
+func NewConn(conn gonet.Conn, opt *Option, controllers []Controller) (gonet.Conn, error) {
+	o := *opt
+	o.controllers = controllers
+	return newDecoyConn(conn, &o)
+}
+
+// ValidName: crypto/tls sends no SNI for an IP address and trims a trailing dot.
+func ValidName(name string) bool {
+	if name == "" || len(name) > 253 || gonet.ParseIP(name) != nil {
+		return false
+	}
+	for _, label := range strings.Split(name, ".") {
+		if label == "" || len(label) > 63 {
+			return false
+		}
+	}
+	for _, c := range []byte(name) {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '-') {
+			return false
+		}
+	}
+	return true
 }
 
 type decoyPlan struct {
@@ -291,6 +362,45 @@ func smallHello(name string) ([]byte, error) {
 	return append(head, body...), nil
 }
 
+// helloTemplate is a decoy ClientHello for one name, and the spans that change per
+// connection: random, session ID, X25519 key share.
+type helloTemplate struct {
+	hello []byte
+	fresh [][2]int
+}
+
+var helloTemplates sync.Map
+
+// freshHello returns a decoy ClientHello for name: built once (about 0.1 ms), then copied
+// with fresh random bytes in the spans a real client would change.
+func freshHello(name string) ([]byte, error) {
+	v, ok := helloTemplates.Load(name)
+	if !ok {
+		h, err := smallHello(name)
+		if err != nil {
+			return nil, err
+		}
+		t := &helloTemplate{hello: h, fresh: [][2]int{
+			{tlsRecordHeader + tlsHandshakeHeader + 2, tlsSessionIDAt},
+			{tlsSessionIDAt + 1, tlsSessionIDAt + 1 + int(h[tlsSessionIDAt])},
+		}}
+		p, end := helloExtensions(h)
+		for q := p + 2; q+tlsExtensionHeader <= min(end, len(h)); q += tlsExtensionHeader + u16(h, q+2) {
+			// key_share with one X25519 entry: list length, group, key length, 32 key bytes
+			if key := q + tlsExtensionHeader + 6; key+32 <= len(h) && u16(h, q) == 51 && u16(h, q+6) == 0x1d && u16(h, q+8) == 32 {
+				t.fresh = append(t.fresh, [2]int{key, key + 32})
+			}
+		}
+		v, _ = helloTemplates.LoadOrStore(name, t)
+	}
+	t := v.(*helloTemplate)
+	h := append([]byte{}, t.hello...)
+	for _, span := range t.fresh {
+		_, _ = rand.Read(h[span[0]:span[1]])
+	}
+	return h, nil
+}
+
 func buildDecoyPlan(data []byte, o *decoyOption) (plan decoyPlan, ok bool, err error) {
 	start, end, found := sniSpan(data)
 	if !found {
@@ -325,7 +435,7 @@ func buildDecoyPlan(data []byte, o *decoyOption) (plan decoyPlan, ok bool, err e
 		}
 		return decoyPlan{real: data[:end], decoy: decoy, tail: data[end:], how: "sni"}, true, nil
 	case decoyHello:
-		decoy, herr := smallHello(o.decoy)
+		decoy, herr := freshHello(o.decoy)
 		if herr != nil {
 			return decoyPlan{}, false, errors.New("decoy hello: failed to build the decoy ClientHello").Base(herr)
 		}
