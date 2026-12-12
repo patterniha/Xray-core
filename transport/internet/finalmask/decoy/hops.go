@@ -9,7 +9,10 @@ import (
 )
 
 const (
-	ttlLifetime  = 10 * time.Minute
+	ttlLifetime = 10 * time.Minute
+	// a path is measured again after this long at the earliest: when the measurement found
+	// no hop, or after ttlFailLimit failed connections
+	ttlRetry     = 30 * time.Second
 	ttlNearest   = 4
 	ttlMargin    = 2
 	ttlMaxMargin = 8
@@ -46,12 +49,14 @@ func (d decoyDrop) usable(ipv6 bool) bool {
 	return false
 }
 
-// ttlEntry is one server path: hop is the measured server hop (0 = not measurable), busy is
-// open while a measurement runs.
+// ttlEntry is one server path: hop is the measured server hop (0 = not measurable), at the
+// time of the measurement, until its expiry, busy is open while a measurement runs.
 type ttlEntry struct {
 	hop, margin, fails int
-	at                 time.Time
-	busy               chan struct{}
+	// optionsBad: a decoy with IP options reached the server
+	optionsBad bool
+	at, until  time.Time
+	busy       chan struct{}
 }
 
 func (e *ttlEntry) ttl() int {
@@ -101,27 +106,32 @@ func (c *ttlCache) decoyTTL(key string, measure func() int) int {
 		defer c.mu.Unlock()
 		return e.ttl()
 	}
-	if e != nil && now.Sub(e.at) <= ttlLifetime {
+	if e != nil && !now.After(e.until) {
 		defer c.mu.Unlock()
 		return e.ttl()
 	}
-	margin := ttlMargin
+	margin, optionsBad := ttlMargin, false
 	if e != nil {
-		// a margin raised by a reach outlives the expiry
-		margin = e.margin
+		// what the connections taught outlives the expiry
+		margin, optionsBad = e.margin, e.optionsBad
 	}
 	for k, o := range c.m {
 		if o.busy == nil && now.Sub(o.at) > 2*ttlLifetime {
 			delete(c.m, k)
 		}
 	}
-	e = &ttlEntry{margin: margin, busy: make(chan struct{})}
+	e = &ttlEntry{margin: margin, optionsBad: optionsBad, busy: make(chan struct{})}
 	c.m[key] = e
 	c.mu.Unlock()
 	hop := measure()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	e.hop, e.at = hop, c.now()
+	e.until = e.at.Add(ttlLifetime)
+	if hop == 0 {
+		// lost probes or a socket error: not a fact about the path
+		e.until = e.at.Add(ttlRetry)
+	}
 	close(e.busy)
 	e.busy = nil
 	return e.ttl()
@@ -144,17 +154,37 @@ func (c *ttlCache) reached(key string) {
 	}
 }
 
-// failed: the connection died after the decoy. The second one in a row re-measures the
-// path on the next dial, keeping the margin reaches taught it.
+// failed: the connection died or stayed silent after the decoy. The second one in a row
+// expires the entry ttlRetry after its measurement, and takes back one step of a margin
+// reaches raised: a TTL below the middlebox fails the same way, and nothing else raises it.
 func (c *ttlCache) failed(key string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if e := c.settled(key); e != nil {
 		e.fails++
 		if e.fails >= ttlFailLimit {
-			e.fails, e.at = 0, time.Time{}
+			e.fails, e.margin = 0, max(e.margin-1, ttlMargin)
+			if retry := e.at.Add(ttlRetry); retry.Before(e.until) {
+				e.until = retry
+			}
 		}
 	}
+}
+
+// optionsReached: a decoy with IP options got to the server, so they drop nothing here.
+func (c *ttlCache) optionsReached(key string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if e := c.settled(key); e != nil {
+		e.optionsBad = true
+	}
+}
+
+func (c *ttlCache) optionsWork(key string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e := c.m[key]
+	return e == nil || !e.optionsBad
 }
 
 func (c *ttlCache) worked(key string) {

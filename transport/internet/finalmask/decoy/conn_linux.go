@@ -16,13 +16,15 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// decoyVerdictWait: a server that sent nothing this long after the decoy counts as failed.
+var decoyVerdictWait = 3 * time.Second
+
 const (
-	decoyQueueWait   = time.Second
-	decoyPoll        = time.Millisecond
-	decoyAckWait     = 5 * time.Second
-	decoyVerdictWait = 3 * time.Second
-	decoySettle      = 5 * time.Millisecond
-	hopMost          = 32
+	decoyQueueWait = time.Second
+	decoyPoll      = time.Millisecond
+	decoyAckWait   = 5 * time.Second
+	decoySettle    = 5 * time.Millisecond
+	hopMost        = 32
 	// per-flow load balancing gives one server several path lengths (LTE: 14..17 while
 	// ICMP says 17): two flows per TTL find the short path more often, and the decoy must
 	// stay below it
@@ -42,7 +44,7 @@ type decoyConn struct {
 	ctx   context.Context
 	first bool
 	key   string
-	// sid is the real ClientHello's session ID while the server's answer is unchecked;
+	// sid is the decoy ClientHello's session ID while the server's answer is unchecked;
 	// atomic because a proxy may Read on another goroutine than it Writes
 	sid      atomic.Pointer[[]byte]
 	reported atomic.Bool
@@ -142,9 +144,9 @@ func (c *decoyConn) Write(p []byte) (int, error) {
 		}
 	}
 	if c.opt.mode == dropAuto && drop.kind == dropTTL {
-		// set before the send: the server's answer can arrive before decoySend returns
-		if sid := helloSessionID(p); sid != nil {
-			sid = bytes.Clone(sid)
+		// set before the send: the server's answer can arrive before decoySend returns.
+		// Not when the decoy carries the real session ID (methods sni and record).
+		if sid := helloSessionID(plan.decoy); sid != nil && !bytes.Equal(sid, helloSessionID(p)) {
 			c.sid.Store(&sid)
 		}
 	}
@@ -165,26 +167,34 @@ func (c *decoyConn) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// Read checks the server's first answer: a ServerHello echoes the session ID of the
-// ClientHello it answers, so another ID means the decoy reached the server. The client
-// then aborts the handshake before watchDecoy can see the decoy acked.
+// Read checks the server's first answer: a TLS 1.3 ServerHello echoes the session ID of the
+// ClientHello it answers, so the decoy's ID means the decoy reached the server. The client
+// then aborts the handshake before watchDecoy can see the decoy acked. Another ID than the
+// real one proves nothing: a TLS 1.2 server picks its own.
 func (c *decoyConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
 	if n > 0 {
 		if sid := c.sid.Swap(nil); sid != nil {
-			if got := helloSessionID(p[:n]); got != nil && !bytes.Equal(got, *sid) {
+			if bytes.Equal(helloSessionID(p[:n]), *sid) {
 				errors.LogWarning(c.ctx, "finalmask decoy: ", c.RemoteAddr(), " answered the decoy ClientHello, its TTL is too high")
-				c.reportReached()
+				c.reportReached(dropTTL)
 			}
 		}
 	}
 	return n, err
 }
 
-// reportReached lowers the decoy TTL for this path once per connection.
-func (c *decoyConn) reportReached() {
-	if c.reported.CompareAndSwap(false, true) {
+// reportReached tells the TTL cache, once per connection, that the decoy sent with kind got
+// to the server: a TTL is lowered, IP options are not used on this path again.
+func (c *decoyConn) reportReached(kind dropMode) {
+	if !c.reported.CompareAndSwap(false, true) {
+		return
+	}
+	switch kind {
+	case dropTTL:
 		ttls.reached(c.key)
+	case dropOptions:
+		ttls.optionsReached(c.key)
 	}
 }
 
@@ -200,7 +210,7 @@ func (c *decoyConn) pickDrop() decoyDrop {
 	if ttl := c.autoTTL(); ttl > 0 {
 		return decoyDrop{kind: dropTTL, ttl: ttl}
 	}
-	if c.opt.noopFallback && !c.ipv6 {
+	if c.opt.noopFallback && !c.ipv6 && ttls.optionsWork(c.key) {
 		return decoyDrop{kind: dropOptions}
 	}
 	return decoyDrop{}
@@ -245,8 +255,8 @@ func (c *decoyConn) watchDecoy(raw syscall.RawConn, before *unix.TCPInfo, drop d
 			o := classify(before, info)
 			if o == outcomeReached {
 				errors.LogWarning(c.ctx, "finalmask decoy: the ", n, " byte decoy sent with ", drop, " reached ", c.RemoteAddr(), ", this connection carried the decoy")
-				if c.opt.mode == dropAuto && drop.kind == dropTTL {
-					c.reportReached()
+				if c.opt.mode == dropAuto {
+					c.reportReached(drop.kind)
 				}
 			} else {
 				errors.LogDebug(c.ctx, "finalmask decoy: the decoy sent with ", drop, " to ", c.RemoteAddr(), ": ", o)
@@ -259,9 +269,9 @@ func (c *decoyConn) watchDecoy(raw syscall.RawConn, before *unix.TCPInfo, drop d
 }
 
 // verdict tells the TTL cache whether the connection lived after the decoy, starting from
-// info, the last TCP_INFO seen: server data means the TTL worked, a reset or close before
-// any data means it failed. Freedom splices the raw fd past decoyConn.Read, so only
-// TCP_INFO can tell.
+// info, the last TCP_INFO seen: server data means the TTL worked; a reset, a close or
+// decoyVerdictWait without any data means it failed (a middlebox may drop and not reset).
+// Freedom splices the raw fd past decoyConn.Read, so only TCP_INFO can tell.
 func (c *decoyConn) verdict(raw syscall.RawConn, before, info *unix.TCPInfo) {
 	wait := decoyPoll
 	deadline := time.Now().Add(decoyVerdictWait)
@@ -276,15 +286,13 @@ func (c *decoyConn) verdict(raw syscall.RawConn, before, info *unix.TCPInfo) {
 		case got > 1 || got == 1 && !closed:
 			ttls.worked(c.key)
 			return
-		case closed:
+		case closed, !time.Now().Before(deadline):
 			if c.reported.Load() {
 				// the decoy reached the server: the margin already took it
 				return
 			}
-			errors.LogInfo(c.ctx, "finalmask decoy: ", c.RemoteAddr(), " closed before any data after the decoy")
+			errors.LogInfo(c.ctx, "finalmask decoy: ", c.RemoteAddr(), " sent no data after the decoy, closed: ", closed)
 			ttls.failed(c.key)
-			return
-		case !time.Now().Before(deadline):
 			return
 		}
 		time.Sleep(wait)

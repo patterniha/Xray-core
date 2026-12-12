@@ -101,6 +101,8 @@ func TestDecoyTTLReachedStepsDownThenGivesUp(t *testing.T) {
 
 func TestDecoyTTLFailsInvalidate(t *testing.T) {
 	c := newTTLCache()
+	now := time.Now()
+	c.now = func() time.Time { return now }
 	var calls atomic.Int32
 	measure := fakeHop(19, &calls)
 	c.decoyTTL("k", measure)
@@ -111,14 +113,77 @@ func TestDecoyTTLFailsInvalidate(t *testing.T) {
 		t.Fatalf("a success between two fails must keep the entry, measured %d times", calls.Load())
 	}
 	c.failed("k")
+	if c.decoyTTL("k", measure); calls.Load() != 1 {
+		t.Fatalf("no re-measure within %v of the last one, measured %d times", ttlRetry, calls.Load())
+	}
+	now = now.Add(ttlRetry + time.Second)
 	if got := c.decoyTTL("k", measure); got != 17 || calls.Load() != 2 {
 		t.Fatalf("two fails in a row must re-measure: got %d, measured %d times", got, calls.Load())
 	}
 	c.reached("k")
-	c.failed("k")
-	c.failed("k")
+	now = now.Add(ttlLifetime + time.Second)
 	if got := c.decoyTTL("k", measure); got != 16 || calls.Load() != 3 {
 		t.Fatalf("a re-measure keeps the margin a reach raised: got %d, measured %d times", got, calls.Load())
+	}
+}
+
+func TestDecoyTTLFailsTakeBackTheMargin(t *testing.T) {
+	c := newTTLCache()
+	var calls atomic.Int32
+	measure := fakeHop(12, &calls)
+	c.decoyTTL("k", measure)
+	for i := 0; i < 6; i++ {
+		c.reached("k")
+	}
+	for want := 5; want <= 10; want++ {
+		c.failed("k")
+		c.failed("k")
+		if got := c.m["k"].ttl(); got != want {
+			t.Fatalf("two fails take back one step of the margin: got %d, want %d", got, want)
+		}
+	}
+	c.failed("k")
+	c.failed("k")
+	if got := c.m["k"].ttl(); got != 10 {
+		t.Fatalf("the margin never drops below %d: got TTL %d", ttlMargin, got)
+	}
+}
+
+func TestDecoyTTLFailedMeasureRetriesSoon(t *testing.T) {
+	c := newTTLCache()
+	now := time.Now()
+	c.now = func() time.Time { return now }
+	var calls atomic.Int32
+	c.decoyTTL("k", fakeHop(0, &calls))
+	if got := c.decoyTTL("k", fakeHop(19, &calls)); got != 0 || calls.Load() != 1 {
+		t.Fatalf("within %v: got %d, measured %d times", ttlRetry, got, calls.Load())
+	}
+	now = now.Add(ttlRetry + time.Second)
+	if got := c.decoyTTL("k", fakeHop(19, &calls)); got != 17 {
+		t.Fatalf("a failed measurement must be retried after %v: got %d", ttlRetry, got)
+	}
+	c.decoyTTL("near", fakeHop(3, &calls))
+	n := calls.Load()
+	now = now.Add(ttlRetry + time.Second)
+	if c.decoyTTL("near", fakeHop(3, &calls)); calls.Load() != n {
+		t.Fatal("a measured near server is a fact, not retried early")
+	}
+}
+
+func TestOptionsReachedOutlivesTheExpiry(t *testing.T) {
+	c := newTTLCache()
+	now := time.Now()
+	c.now = func() time.Time { return now }
+	var calls atomic.Int32
+	if !c.optionsWork("k") {
+		t.Fatal("an unknown path may try IP options")
+	}
+	c.decoyTTL("k", fakeHop(3, &calls))
+	c.optionsReached("k")
+	now = now.Add(ttlLifetime + time.Second)
+	c.decoyTTL("k", fakeHop(3, &calls))
+	if c.optionsWork("k") || calls.Load() != 2 {
+		t.Fatalf("IP options that reached the server must stay off, measured %d times", calls.Load())
 	}
 }
 

@@ -115,10 +115,12 @@ func TestMeasureHopCopiesSocketRoute(t *testing.T) {
 }
 
 func TestVerdict(t *testing.T) {
-	defer func(old *ttlCache) { ttls = old }(ttls)
-	for _, server := range []string{"data", "reset", "close"} {
+	defer func(old *ttlCache, wait time.Duration) { ttls, decoyVerdictWait = old, wait }(ttls, decoyVerdictWait)
+	decoyVerdictWait = 100 * time.Millisecond
+	for _, server := range []string{"data", "reset", "close", "silent"} {
 		ttls = newTTLCache()
-		ttls.m["k"] = &ttlEntry{hop: 19, margin: ttlMargin, fails: 1, at: time.Now()}
+		now := time.Now()
+		ttls.m["k"] = &ttlEntry{hop: 19, margin: ttlMargin, fails: 1, at: now, until: now.Add(ttlLifetime)}
 		ln, conn, raw := loopbackConn(t, &net.Dialer{})
 		s, err := ln.Accept()
 		if err != nil {
@@ -134,11 +136,14 @@ func TestVerdict(t *testing.T) {
 			s.Close()
 		case "close":
 			s.Close()
+		case "silent":
+			defer s.Close()
 		}
 		(&decoyConn{Conn: conn, ctx: context.Background(), key: "k"}).verdict(raw, before, before)
 		e := ttls.m["k"]
-		// data resets the fails; a reset or a close is the 2nd fail, which expires the entry
-		if server == "data" && (e == nil || e.fails != 0 || e.at.IsZero()) || server != "data" && (e == nil || !e.at.IsZero()) {
+		// data resets the fails; a reset, a close or silence is the 2nd fail, which expires the entry early
+		early := e != nil && !e.until.After(e.at.Add(ttlRetry))
+		if server == "data" && (e == nil || e.fails != 0 || early) || server != "data" && !early {
 			t.Fatalf("server %s: entry %+v", server, e)
 		}
 	}
@@ -152,15 +157,16 @@ func TestReadSpotsAnAnsweredDecoy(t *testing.T) {
 		b[tlsSessionIDAt+1] = sid
 		return b
 	}
+	// the real ClientHello has session ID 1, the decoy 2; 3 is a TLS 1.2 server's own ID
 	for _, c := range []struct {
 		answer byte
 		want   int
-	}{{1, 17}, {2, 16}} {
+	}{{1, 17}, {2, 16}, {3, 17}} {
 		ttls = newTTLCache()
-		ttls.m["k"] = &ttlEntry{hop: 19, margin: ttlMargin, at: time.Now()}
+		ttls.m["k"] = &ttlEntry{hop: 19, margin: ttlMargin, at: time.Now(), until: time.Now().Add(ttlLifetime)}
 		client, server := net.Pipe()
 		conn := &decoyConn{Conn: client, ctx: context.Background(), key: "k"}
-		sid := helloSessionID(hello(1))
+		sid := helloSessionID(hello(2))
 		conn.sid.Store(&sid)
 		// the answer is written on another goroutine than the one reading, as a proxy does
 		go func() { server.Write(hello(c.answer)); server.Close() }()
@@ -174,8 +180,10 @@ func TestReadSpotsAnAnsweredDecoy(t *testing.T) {
 func TestPickDropFallback(t *testing.T) {
 	defer func(old *ttlCache) { ttls = old }(ttls)
 	ttls = newTTLCache()
-	ttls.m["near"] = &ttlEntry{hop: 3, margin: ttlMargin, at: time.Now()}
-	ttls.m["far"] = &ttlEntry{hop: 19, margin: ttlMargin, at: time.Now()}
+	until := time.Now().Add(ttlLifetime)
+	ttls.m["near"] = &ttlEntry{hop: 3, margin: ttlMargin, at: time.Now(), until: until}
+	ttls.m["far"] = &ttlEntry{hop: 19, margin: ttlMargin, at: time.Now(), until: until}
+	ttls.m["options reached"] = &ttlEntry{hop: 3, margin: ttlMargin, optionsBad: true, at: time.Now(), until: until}
 	cases := []struct {
 		key        string
 		noop, ipv6 bool
@@ -185,6 +193,7 @@ func TestPickDropFallback(t *testing.T) {
 		{"near", false, false, decoyDrop{}},
 		{"near", true, true, decoyDrop{}},
 		{"far", true, false, decoyDrop{kind: dropTTL, ttl: 17}},
+		{"options reached", true, false, decoyDrop{}},
 	}
 	for _, c := range cases {
 		conn := &decoyConn{opt: &decoyOption{noopFallback: c.noop}, ipv6: c.ipv6, key: c.key}

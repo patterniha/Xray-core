@@ -145,6 +145,9 @@ func TestBuildDecoyPlan(t *testing.T) {
 			switch plan.how {
 			case "record", "hello":
 				wellFormed(t, plan.decoy)
+				if sid := helloSessionID(plan.decoy); plan.how == "hello" && (sid == nil || bytes.Equal(sid, helloSessionID(appData))) {
+					t.Fatal("hello: Read tells the decoy from the real ClientHello by its own session ID")
+				}
 				if nameOf(t, plan.decoy) != decoy {
 					t.Fatalf("%s: decoy names %q", plan.how, nameOf(t, plan.decoy))
 				}
