@@ -3,6 +3,7 @@
 package decoy
 
 import (
+	"context"
 	"io"
 	"net"
 	"os"
@@ -17,19 +18,178 @@ import (
 func TestClassify(t *testing.T) {
 	before := &unix.TCPInfo{Total_retrans: 1, Bytes_retrans: 100}
 	cases := []struct {
-		after     unix.TCPInfo
-		probeDied bool
-		want      outcome
+		after unix.TCPInfo
+		want  outcome
 	}{
-		{unix.TCPInfo{Total_retrans: 1, Bytes_retrans: 100}, false, outcomeReached},
-		{unix.TCPInfo{Total_retrans: 2, Bytes_retrans: 400}, false, outcomeDropped},
-		{unix.TCPInfo{Total_retrans: 2, Bytes_retrans: 101}, true, outcomeReached},
-		{unix.TCPInfo{Total_retrans: 2, Bytes_retrans: 300}, true, outcomeDropped},
-		{unix.TCPInfo{Total_retrans: 2, Bytes_retrans: 100}, true, outcomeUnknown},
+		{unix.TCPInfo{Total_retrans: 1, Bytes_retrans: 100}, outcomeReached},
+		{unix.TCPInfo{Total_retrans: 2, Bytes_retrans: 400}, outcomeDropped},
+		{unix.TCPInfo{Total_retrans: 2, Bytes_retrans: 100}, outcomeDropped},
 	}
 	for _, c := range cases {
-		if got := classify(before, &c.after, c.probeDied); got != c.want {
-			t.Errorf("%+v probe died %v: got %v, want %v", c.after, c.probeDied, got, c.want)
+		if got := classify(before, &c.after); got != c.want {
+			t.Errorf("%+v: got %v, want %v", c.after, got, c.want)
+		}
+	}
+}
+
+func loopbackConn(t *testing.T, d *net.Dialer) (net.Listener, net.Conn, syscall.RawConn) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	conn, err := d.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	raw, _ := conn.(*net.TCPConn).SyscallConn()
+	return ln, conn, raw
+}
+
+func TestMeasureHopLoopback(t *testing.T) {
+	ln, _, raw := loopbackConn(t, &net.Dialer{})
+	if hop := measureHop(raw, ln.Addr().(*net.TCPAddr), false); hop != 1 {
+		t.Fatalf("got hop %d, want 1", hop)
+	}
+}
+
+func openFDs(t *testing.T) int {
+	fds, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(fds)
+}
+
+func TestMeasureHopClosesEverySocket(t *testing.T) {
+	ln, _, raw := loopbackConn(t, &net.Dialer{})
+	closed, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := closed.Addr().(*net.TCPAddr)
+	closed.Close()
+	before := openFDs(t)
+	if hop := measureHop(raw, refused, false); hop != 0 {
+		t.Fatalf("a closed port: got hop %d, want 0", hop)
+	}
+	if hop := measureHop(raw, ln.Addr().(*net.TCPAddr), false); hop != 1 {
+		t.Fatalf("got hop %d, want 1", hop)
+	}
+	if after := openFDs(t); after != before {
+		t.Fatalf("%d fds open before, %d after", before, after)
+	}
+}
+
+func TestMeasureHopCopiesSocketRoute(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("SO_MARK needs root")
+	}
+	d := &net.Dialer{LocalAddr: &net.TCPAddr{IP: net.IP{127, 0, 0, 5}}, Control: func(_, _ string, c syscall.RawConn) error {
+		return c.Control(func(fd uintptr) {
+			_ = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_MARK, 0x2a)
+			_ = unix.BindToDevice(int(fd), "lo")
+		})
+	}}
+	ln, _, raw := loopbackConn(t, d)
+	defer func() { hopSocketHook = nil }()
+	probes := 0
+	hopSocketHook = func(fd int) {
+		probes++
+		mark, _ := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_MARK)
+		dev, _ := unix.GetsockoptString(fd, unix.SOL_SOCKET, unix.SO_BINDTODEVICE)
+		sa, _ := unix.Getsockname(fd)
+		local, _ := sa.(*unix.SockaddrInet4)
+		if mark != 0x2a || dev != "lo" || local == nil || local.Addr != [4]byte{127, 0, 0, 5} {
+			t.Errorf("probe %d: mark %#x, device %q, local %+v", probes, mark, dev, sa)
+		}
+	}
+	if hop := measureHop(raw, ln.Addr().(*net.TCPAddr), false); hop != 1 {
+		t.Fatalf("got hop %d, want 1", hop)
+	}
+	if probes != hopMost*hopTries {
+		t.Fatalf("%d probes, want %d", probes, hopMost*hopTries)
+	}
+}
+
+func TestVerdict(t *testing.T) {
+	defer func(old *ttlCache) { ttls = old }(ttls)
+	for _, server := range []string{"data", "reset", "close"} {
+		ttls = newTTLCache()
+		ttls.m["k"] = &ttlEntry{hop: 19, margin: ttlMargin, fails: 1, at: time.Now()}
+		ln, conn, raw := loopbackConn(t, &net.Dialer{})
+		s, err := ln.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		before := tcpInfo(raw)
+		switch server {
+		case "data":
+			_, _ = s.Write([]byte("x"))
+			defer s.Close()
+		case "reset":
+			_ = s.(*net.TCPConn).SetLinger(0)
+			s.Close()
+		case "close":
+			s.Close()
+		}
+		(&decoyConn{Conn: conn, ctx: context.Background(), key: "k"}).verdict(raw, before, before)
+		e := ttls.m["k"]
+		// data resets the fails; a reset or a close is the 2nd fail, which expires the entry
+		if server == "data" && (e == nil || e.fails != 0 || e.at.IsZero()) || server != "data" && (e == nil || !e.at.IsZero()) {
+			t.Fatalf("server %s: entry %+v", server, e)
+		}
+	}
+}
+
+func TestReadSpotsAnAnsweredDecoy(t *testing.T) {
+	defer func(old *ttlCache) { ttls = old }(ttls)
+	hello := func(sid byte) []byte {
+		b := make([]byte, tlsSessionIDAt+1+32)
+		b[0], b[tlsSessionIDAt] = tlsHandshakeRecord, 32
+		b[tlsSessionIDAt+1] = sid
+		return b
+	}
+	for _, c := range []struct {
+		answer byte
+		want   int
+	}{{1, 17}, {2, 16}} {
+		ttls = newTTLCache()
+		ttls.m["k"] = &ttlEntry{hop: 19, margin: ttlMargin, at: time.Now()}
+		client, server := net.Pipe()
+		conn := &decoyConn{Conn: client, ctx: context.Background(), key: "k"}
+		sid := helloSessionID(hello(1))
+		conn.sid.Store(&sid)
+		// the answer is written on another goroutine than the one reading, as a proxy does
+		go func() { server.Write(hello(c.answer)); server.Close() }()
+		conn.Read(make([]byte, 100))
+		if got := ttls.m["k"].ttl(); got != c.want {
+			t.Errorf("ServerHello session ID %d: TTL %d, want %d", c.answer, got, c.want)
+		}
+	}
+}
+
+func TestPickDropFallback(t *testing.T) {
+	defer func(old *ttlCache) { ttls = old }(ttls)
+	ttls = newTTLCache()
+	ttls.m["near"] = &ttlEntry{hop: 3, margin: ttlMargin, at: time.Now()}
+	ttls.m["far"] = &ttlEntry{hop: 19, margin: ttlMargin, at: time.Now()}
+	cases := []struct {
+		key        string
+		noop, ipv6 bool
+		want       decoyDrop
+	}{
+		{"near", true, false, decoyDrop{kind: dropOptions}},
+		{"near", false, false, decoyDrop{}},
+		{"near", true, true, decoyDrop{}},
+		{"far", true, false, decoyDrop{kind: dropTTL, ttl: 17}},
+	}
+	for _, c := range cases {
+		conn := &decoyConn{opt: &decoyOption{noopFallback: c.noop}, ipv6: c.ipv6, key: c.key}
+		if got := conn.pickDrop(); got != c.want {
+			t.Errorf("%+v: got %v", c, got)
 		}
 	}
 }

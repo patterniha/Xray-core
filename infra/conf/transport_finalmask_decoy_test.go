@@ -12,8 +12,8 @@ func TestDecoyMaskBuild(t *testing.T) {
 		json string
 		want *decoy.Config
 	}{
-		{`{"sni":"hcaptcha.com"}`, &decoy.Config{Method: decoy.Method_SNI, Sni: "hcaptcha.com"}},
-		{`{"method":"name","sni":"a.example.com","drop":"auto"}`, &decoy.Config{Method: decoy.Method_NAME, Sni: "a.example.com"}},
+		{`{"sni":"hcaptcha.com"}`, &decoy.Config{Method: decoy.Method_SNI, Sni: "hcaptcha.com", NoopFallback: true}},
+		{`{"method":"name","sni":"a.example.com","drop":"auto"}`, &decoy.Config{Method: decoy.Method_NAME, Sni: "a.example.com", NoopFallback: true}},
 		{`{"method":"record","sni":"example.com","drop":8}`, &decoy.Config{Method: decoy.Method_RECORD, Sni: "example.com", Drop: decoy.Drop_TTL, Ttl: 8}},
 		{`{"method":"hello","sni":"example.com","drop":"ip-options"}`, &decoy.Config{Method: decoy.Method_HELLO, Sni: "example.com", Drop: decoy.Drop_IP_OPTIONS}},
 		{`{"method":"sni","sni":"example.com","drop":"md5"}`, &decoy.Config{Method: decoy.Method_SNI, Sni: "example.com", Drop: decoy.Drop_MD5}},
@@ -28,7 +28,7 @@ func TestDecoyMaskBuild(t *testing.T) {
 			t.Fatalf("%s: %v", c.json, err)
 		}
 		got := built.(*decoy.Config)
-		if got.Method != c.want.Method || got.Sni != c.want.Sni || got.Drop != c.want.Drop || got.Ttl != c.want.Ttl {
+		if got.Method != c.want.Method || got.Sni != c.want.Sni || got.Drop != c.want.Drop || got.Ttl != c.want.Ttl || got.NoopFallback != c.want.NoopFallback {
 			t.Fatalf("%s: got %v", c.json, got)
 		}
 	}

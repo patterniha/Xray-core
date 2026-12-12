@@ -326,9 +326,11 @@ func (c *DecoyMask) Build() (proto.Message, error) {
 	var ttl uint32
 	switch {
 	case len(c.Drop) == 0:
+		config.NoopFallback = true
 	case json.Unmarshal(c.Drop, &word) == nil:
 		switch word {
 		case "", "auto":
+			config.NoopFallback = true
 		case "ip-options":
 			config.Drop = decoy.Drop_IP_OPTIONS
 		case "md5":

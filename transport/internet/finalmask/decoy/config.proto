@@ -25,4 +25,5 @@ message Config {
   string sni = 2;
   Drop drop = 3;
   uint32 ttl = 4;
+  bool noop_fallback = 5;
 }

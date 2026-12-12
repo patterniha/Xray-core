@@ -234,6 +234,7 @@ func TestDecoyLab(t *testing.T) {
 	}
 	scenarios = append(scenarios,
 		scenario{mode: `{` + sni + `}`, addr: labServer, conns: 6},
+		scenario{mode: `{"method":3,` + sni + `,"noop_fallback":true}`, addr: labServer, conns: 3},
 		scenario{mode: `{"method":0,` + sni + `,"drop":1,"ttl":2}`, addr: labServer6, conns: 1},
 		scenario{mode: `{"method":1,` + sni + `,"drop":3}`, addr: labServer6, conns: 1},
 		scenario{mode: `{` + sni + `}`, addr: labServer6, conns: 6},
@@ -265,6 +266,15 @@ func TestDecoyLab(t *testing.T) {
 		}
 		if want := fmt.Sprint("vmsplice ", sc.noMemfd == "1"); !strings.Contains(b, want) {
 			t.Fatalf("%s: want %q in\n%s", name, want, b)
+		}
+		// auto: the server is 4 hops away, the middlebox 1, so the decoy goes with TTL 2
+		if !strings.Contains(sc.mode, "drop") {
+			if !strings.Contains(b, "server hop 4 ") || !strings.Contains(b, "sent with TTL 2") {
+				t.Fatalf("%s: want the measured hop 4 and TTL 2 in\n%s", name, b)
+			}
+			_, hop, _ := strings.Cut(b, "finalmask decoy: server hop")
+			hop, _, _ = strings.Cut(hop, "\n")
+			t.Log(name, ": server hop", hop)
 		}
 		expectSNI(labBlocked, sc.conns)
 		if seen := labAllowedSeen(t) - before; seen < sc.conns {
