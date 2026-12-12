@@ -6,6 +6,7 @@ import (
 
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/transport/internet/decoy"
 )
 
 // dialMode is a ";"-separated list of options applied to the first writes of a dialed TCP
@@ -42,9 +43,16 @@ const dialModeSeparator = ";"
 // connection's remote IP is IPv4; "oob6"/"ttl6" only when it is IPv6. "oob" can't be
 // combined with "oob4"/"oob6", nor "ttl" with "ttl4"/"ttl6", e.g. "oob4.0,0;oob6.5,_,8"
 // sends oob.0,0 on IPv4 and oob.5,_,8 on IPv6.
+//
+// "Decoy222.[strict.][<method>.]<drop>.<name>" sends, before a TLS ClientHello, a decoy whose
+// SNI is <name> and that reaches the middlebox but dies before the server; the kernel's
+// retransmission then carries the real ClientHello. Linux and Android, no root; see
+// decoy.Parse for the parts: "Decoy222.auto.chatgpt.com", "Decoy222.fullhello.17.chatgpt.com".
+// Not with "oob" or "ttl", and not under a finalmask that splits the ClientHello (fragment).
 const (
-	oobDialModeName = "oob"
-	ttlDialModeName = "ttl"
+	oobDialModeName      = "oob"
+	ttlDialModeName      = "ttl"
+	decoy222DialModeName = "Decoy222"
 )
 
 // dialModePassthroughToken, in place of a value in a list, leaves the write at its
@@ -79,10 +87,25 @@ func (o dialModeOption) appliesTo(ipv6 bool) bool {
 	}
 }
 
-// dialModeOptions holds the parsed oob and ttl options of a dialMode.
+// dialModeOptions holds the parsed oob, ttl and Decoy222 options of a dialMode.
 type dialModeOptions struct {
-	oob []dialModeOption
-	ttl []dialModeOption
+	oob     []dialModeOption
+	ttl     []dialModeOption
+	fakeSni *decoy.Option
+}
+
+// CheckDialMode validates a dialMode that names "Decoy222" when the config is built, so a
+// typo fails the load and not every dial; any other value is passed through as before.
+// spoof reports a "Decoy222" option, which has needs of its own.
+func CheckDialMode(dialMode string) (spoof bool, err error) {
+	if !strings.Contains(strings.ToLower(dialMode), strings.ToLower(decoy222DialModeName)) {
+		return false, nil
+	}
+	opts, err := parseDialMode(dialMode)
+	if err != nil {
+		return false, err
+	}
+	return opts.fakeSni != nil, nil
 }
 
 // parseDialMode splits a dialMode into its ";"-separated options and parses each. Within
@@ -92,6 +115,13 @@ func parseDialMode(dialMode string) (*dialModeOptions, error) {
 	opts := &dialModeOptions{}
 	seen := map[string]bool{} // option name plus family, e.g. "oob", "ttl4"
 	for _, entry := range strings.Split(dialMode, dialModeSeparator) {
+		if value, ok := strings.CutPrefix(entry, decoy222DialModeName+"."); ok {
+			if opts.fakeSni, ok = decoy.Parse(value); !ok || seen[decoy222DialModeName] {
+				return nil, errors.New(`invalid dialMode, want "Decoy222.[strict.][clienthello|fullhello|hellostart|hostname|hex.]<auto|auto-ipopt|1..255|ipopt|md5>.<domain or hex>" once: `, dialMode)
+			}
+			seen[decoy222DialModeName] = true
+			continue
+		}
 		name, family, list, ok := splitDialModeOption(entry)
 		if !ok {
 			return nil, errors.New("unsupported dialMode: ", dialMode)
@@ -119,6 +149,9 @@ func parseDialMode(dialMode string) (*dialModeOptions, error) {
 		if seen[name] && (seen[name+"4"] || seen[name+"6"]) {
 			return nil, errors.New(`dialMode: "`, name, `" can't be combined with "`, name, `4"/"`, name, `6": `, dialMode)
 		}
+	}
+	if opts.fakeSni != nil && len(seen) > 1 {
+		return nil, errors.New(`dialMode: "Decoy222" can't be combined with "oob" or "ttl": `, dialMode)
 	}
 	return opts, nil
 }

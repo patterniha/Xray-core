@@ -4,6 +4,7 @@ import (
 	"context"
 	go_errors "errors"
 	"runtime"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/features/outbound"
+	"github.com/xtls/xray-core/transport/internet/decoy"
 )
 
 var (
@@ -19,6 +21,9 @@ var (
 	ControllersLock       sync.Mutex
 	effectiveSystemDialer SystemDialer = &DefaultSystemDialer{}
 )
+
+// decoyUDPWarning: said once, a freedom outbound dials UDP all the time.
+var decoyUDPWarning sync.Once
 
 type SystemDialer interface {
 	Dial(ctx context.Context, source net.Address, destination net.Destination, sockopt *SocketConfig) (net.Conn, error)
@@ -64,6 +69,24 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
 	conn, err := d.DialInitial(ctx, src, dest, sockopt)
 	if err != nil {
 		return conn, err
+	}
+
+	// Decoy222: a decoy ClientHello ahead of the first write, see package decoy.
+	if dialOpts != nil && dialOpts.fakeSni != nil && dest.Network != net.Network_TCP {
+		decoyUDPWarning.Do(func() {
+			errors.LogWarning(ctx, `dialMode "Decoy222" acts on TCP only: UDP and QUIC connections (h3, Hysteria) are sent as they are`)
+		})
+	}
+	if dialOpts != nil && dialOpts.fakeSni != nil && dest.Network == net.Network_TCP {
+		ControllersLock.Lock()
+		controllers := slices.Clone(Controllers)
+		ControllersLock.Unlock()
+		decoyConn, err := decoy.NewConn(conn, dialOpts.fakeSni, controllers)
+		if err != nil {
+			conn.Close()
+			return nil, err
+		}
+		return decoyConn, nil
 	}
 
 	// Apply the oob and ttl options for the connection's remote IP family to its first
