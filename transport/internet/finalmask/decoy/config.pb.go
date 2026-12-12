@@ -131,6 +131,7 @@ type Config struct {
 	Sni           string                 `protobuf:"bytes,2,opt,name=sni,proto3" json:"sni,omitempty"`
 	Drop          Drop                   `protobuf:"varint,3,opt,name=drop,proto3,enum=xray.transport.internet.finalmask.decoy.Drop" json:"drop,omitempty"`
 	Ttl           uint32                 `protobuf:"varint,4,opt,name=ttl,proto3" json:"ttl,omitempty"`
+	NoopFallback  bool                   `protobuf:"varint,5,opt,name=noop_fallback,json=noopFallback,proto3" json:"noop_fallback,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -193,16 +194,24 @@ func (x *Config) GetTtl() uint32 {
 	return 0
 }
 
+func (x *Config) GetNoopFallback() bool {
+	if x != nil {
+		return x.NoopFallback
+	}
+	return false
+}
+
 var File_transport_internet_finalmask_decoy_config_proto protoreflect.FileDescriptor
 
 const file_transport_internet_finalmask_decoy_config_proto_rawDesc = "" +
 	"\n" +
-	"/transport/internet/finalmask/decoy/config.proto\x12'xray.transport.internet.finalmask.decoy\"\xb8\x01\n" +
+	"/transport/internet/finalmask/decoy/config.proto\x12'xray.transport.internet.finalmask.decoy\"\xdd\x01\n" +
 	"\x06Config\x12G\n" +
 	"\x06method\x18\x01 \x01(\x0e2/.xray.transport.internet.finalmask.decoy.MethodR\x06method\x12\x10\n" +
 	"\x03sni\x18\x02 \x01(\tR\x03sni\x12A\n" +
 	"\x04drop\x18\x03 \x01(\x0e2-.xray.transport.internet.finalmask.decoy.DropR\x04drop\x12\x10\n" +
-	"\x03ttl\x18\x04 \x01(\rR\x03ttl*2\n" +
+	"\x03ttl\x18\x04 \x01(\rR\x03ttl\x12#\n" +
+	"\rnoop_fallback\x18\x05 \x01(\bR\fnoopFallback*2\n" +
 	"\x06Method\x12\a\n" +
 	"\x03SNI\x10\x00\x12\b\n" +
 	"\x04NAME\x10\x01\x12\n" +

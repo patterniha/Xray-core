@@ -92,6 +92,7 @@ var (
 		"merge":          func() interface{} { return new(MergeMask) },
 		"sudoku":         func() interface{} { return new(Sudoku) },
 		"decoy":          func() interface{} { return new(DecoyMask) },
+		"mirage-sni":     func() interface{} { return new(MirageSNI) },
 		"xmc":            func() interface{} { return new(XMC) },
 	}, "type", "settings")
 
@@ -326,9 +327,11 @@ func (c *DecoyMask) Build() (proto.Message, error) {
 	var ttl uint32
 	switch {
 	case len(c.Drop) == 0:
+		config.NoopFallback = true
 	case json.Unmarshal(c.Drop, &word) == nil:
 		switch word {
 		case "", "auto":
+			config.NoopFallback = true
 		case "ip-options":
 			config.Drop = decoy.Drop_IP_OPTIONS
 		case "md5":
@@ -344,9 +347,46 @@ func (c *DecoyMask) Build() (proto.Message, error) {
 	return config, nil
 }
 
+// MirageSNI is the decoy engine with method hello: a separate decoy ClientHello, dropped
+// by a TTL measured per server ("ttl": "auto") or fixed, with IP options ("noop") as the
+// fallback when auto finds no TTL.
+type MirageSNI struct {
+	DecoySNI string          `json:"decoy_sni"`
+	TTL      json.RawMessage `json:"ttl"`
+	Noop     bool            `json:"noop"`
+}
+
+func (c *MirageSNI) Build() (proto.Message, error) {
+	if !validDecoyName(c.DecoySNI) {
+		return nil, errors.New(`mirage-sni "decoy_sni" must be a domain name, got `, c.DecoySNI)
+	}
+	config := &decoy.Config{Method: decoy.Method_HELLO, Sni: c.DecoySNI, NoopFallback: c.Noop}
+	var word string
+	var ttl uint32
+	switch {
+	case len(c.TTL) == 0, json.Unmarshal(c.TTL, &word) == nil && word == "auto":
+	case json.Unmarshal(c.TTL, &ttl) == nil && ttl >= 1 && ttl <= 255:
+		if c.Noop {
+			return nil, errors.New(`mirage-sni "noop" needs "ttl": "auto"`)
+		}
+		config.Drop, config.Ttl = decoy.Drop_TTL, ttl
+	default:
+		return nil, errors.New(`mirage-sni "ttl" must be "auto" or 1..255, got `, string(c.TTL))
+	}
+	return config, nil
+}
+
+// validDecoyName: a host name TLS puts in the server_name extension as given. crypto/tls
+// sends no name for an IP address and trims a trailing dot, so a decoy ClientHello for
+// either would show the middlebox no name, or another one.
 func validDecoyName(name string) bool {
-	if name == "" || len(name) > 253 {
+	if name == "" || len(name) > 253 || net.ParseIP(name) != nil {
 		return false
+	}
+	for _, label := range strings.Split(name, ".") {
+		if label == "" || len(label) > 63 {
+			return false
+		}
 	}
 	for _, c := range []byte(name) {
 		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '-') {

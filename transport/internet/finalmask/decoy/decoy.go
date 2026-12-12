@@ -30,29 +30,16 @@ const (
 )
 
 type decoyOption struct {
-	method decoyMethod
-	decoy  string
-	mode   dropMode
-	ttl    int
+	method       decoyMethod
+	decoy        string
+	mode         dropMode
+	ttl          int
+	noopFallback bool
 }
 
 type decoyPlan struct {
 	pre, real, decoy, tail []byte
 	how                    string
-}
-
-func (p decoyPlan) splitFirst() ([]byte, decoyPlan, bool) {
-	if len(p.pre) > 0 {
-		b := p.pre[:1]
-		p.pre = p.pre[1:]
-		return b, p, true
-	}
-	if len(p.real) < 2 || p.real[0] != p.decoy[0] {
-		return nil, p, false
-	}
-	b := p.real[:1]
-	p.real, p.decoy = p.real[1:], p.decoy[1:]
-	return b, p, true
 }
 
 const (
@@ -76,6 +63,19 @@ func putU16(b []byte, at, v int) { binary.BigEndian.PutUint16(b[at:], uint16(v))
 func addU16(b []byte, at, delta int) { putU16(b, at, u16(b, at)+delta) }
 
 func tlsRecordEnd(b []byte) int { return tlsRecordHeader + u16(b, 3) }
+
+// helloSessionID returns the legacy session ID of a ClientHello or ServerHello record, nil
+// when b is too short to hold it or the ID is empty.
+func helloSessionID(b []byte) []byte {
+	if len(b) <= tlsSessionIDAt || b[0] != tlsHandshakeRecord {
+		return nil
+	}
+	n := int(b[tlsSessionIDAt])
+	if n == 0 || len(b) < tlsSessionIDAt+1+n {
+		return nil
+	}
+	return b[tlsSessionIDAt+1 : tlsSessionIDAt+1+n]
+}
 
 func tlsHelloEnd(b []byte) int {
 	return tlsRecordHeader + tlsHandshakeHeader + (int(b[6])<<16 | int(b[7])<<8 | int(b[8]))
@@ -331,7 +331,7 @@ func buildDecoyPlan(data []byte, o *decoyOption) (plan decoyPlan, ok bool, err e
 		}
 		framed := tlsRecordSplit(data, len(decoy))
 		if framed == nil {
-			return nameOnly("name (hello: the ClientHello is not longer than the decoy)"), true, nil
+			return nameOnly("name (hello: the ClientHello is not whole in the first write, or not longer than the decoy)"), true, nil
 		}
 		n := len(decoy)
 		return decoyPlan{real: framed[:n], decoy: decoy, tail: framed[n:], how: "hello"}, true, nil

@@ -3,7 +3,10 @@
 package decoy
 
 import (
+	"bytes"
 	"context"
+	"slices"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -11,15 +14,25 @@ import (
 
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/transport/internet"
 	"golang.org/x/sys/unix"
 )
 
+// decoyVerdictWait: a server that sent nothing this long after the decoy counts as failed.
+var decoyVerdictWait = 3 * time.Second
+
 const (
-	decoyQueueWait  = time.Second
-	decoyPoll       = time.Millisecond
-	decoyAckWait    = 5 * time.Second
-	decoyProbeFloor = 50 * time.Millisecond
-	decoySettle     = 5 * time.Millisecond
+	decoyQueueWait = time.Second
+	decoyPoll      = time.Millisecond
+	decoyAckWait   = 5 * time.Second
+	decoySettle    = 5 * time.Millisecond
+	hopMost        = 32
+	// per-flow load balancing gives one server several path lengths (LTE: 14..17 while
+	// ICMP says 17): two flows per TTL find the short path more often, and the decoy must
+	// stay below it
+	hopTries  = 2
+	hopWait   = 2500 * time.Millisecond
+	hopSettle = 250 * time.Millisecond
 )
 
 var ipOptionNops = []byte{1, 1, 1, 1}
@@ -28,10 +41,23 @@ var md5Key = []byte("xray")
 
 type decoyConn struct {
 	net.Conn
-	opt   *decoyOption
-	ipv6  bool
-	ctx   context.Context
-	first bool
+	opt  *decoyOption
+	ipv6 bool
+	ctx  context.Context
+	// started: the first Write was taken
+	started atomic.Bool
+	// used is the TTL of the decoy (0: another drop), end its last byte in the stream,
+	// sent the time it went out; set before the watcher starts and before sid
+	used, end int
+	sent      time.Time
+	key       string
+	// sid is the decoy ClientHello's session ID while the server's answer is unchecked;
+	// atomic because a proxy may Read on another goroutine than it Writes
+	sid      atomic.Pointer[[]byte]
+	reported atomic.Bool
+	// closing is the TCP_INFO Close read last: the fd tells nothing once it is closed, and a
+	// client whose handshake the decoy broke closes within a few ms of the server's answer
+	closing atomic.Pointer[unix.TCPInfo]
 }
 
 func newDecoyConn(conn net.Conn, opt *decoyOption) (net.Conn, error) {
@@ -40,15 +66,38 @@ func newDecoyConn(conn net.Conn, opt *decoyOption) (net.Conn, error) {
 		return nil, errors.New("finalmask decoy must be the last tcp mask, on the TCP connection itself")
 	}
 	if raw, err := sc.SyscallConn(); err == nil {
-		fastOpen := 0
+		fastOpen, protocol := 0, 0
 		_ = raw.Control(func(fd uintptr) {
 			fastOpen, _ = unix.GetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_FASTOPEN_CONNECT)
+			protocol, _ = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_PROTOCOL)
 		})
 		if fastOpen != 0 {
 			return nil, errors.New("finalmask decoy can't be combined with tcpFastOpen")
 		}
+		// an MPTCP socket takes no IP_TTL, IP_OPTIONS or TCP_MD5SIG
+		if protocol == unix.IPPROTO_MPTCP {
+			return nil, errors.New("finalmask decoy can't be combined with tcpMptcp")
+		}
 	}
-	return &decoyConn{Conn: conn, opt: opt, ipv6: isIPv6(conn.RemoteAddr()), ctx: context.Background(), first: true}, nil
+	c := &decoyConn{Conn: conn, opt: opt, ipv6: isIPv6(conn.RemoteAddr()), ctx: context.Background()}
+	if opt.mode == dropAuto {
+		c.key = ttlKey(conn.LocalAddr(), conn.RemoteAddr())
+		// measure while the caller sets up TLS
+		go c.autoTTL()
+	}
+	return c, nil
+}
+
+func (c *decoyConn) autoTTL() int {
+	return ttls.decoyTTL(c.key, func() int {
+		hop := 0
+		addr, _ := c.RemoteAddr().(*net.TCPAddr)
+		if raw, err := c.Conn.(syscall.Conn).SyscallConn(); err == nil && addr != nil {
+			hop = measureHop(c.ctx, raw, addr, c.ipv6)
+		}
+		errors.LogInfo(c.ctx, "finalmask decoy: server hop ", hop, " for ", c.key)
+		return hop
+	})
 }
 
 func isIPv6(addr net.Addr) bool {
@@ -73,11 +122,30 @@ func (c *decoyConn) SyscallConn() (syscall.RawConn, error) {
 	return nil, errors.New("decoyConn: underlying connection is not a syscall.Conn")
 }
 
+func (c *decoyConn) Close() error {
+	if sc, ok := c.Conn.(syscall.Conn); ok {
+		// not on a second Close: the fd is closed then, and nil would wipe what the first read
+		if raw, err := sc.SyscallConn(); err == nil {
+			if info := tcpInfo(raw); info != nil {
+				c.closing.Store(info)
+			}
+		}
+	}
+	return c.Conn.Close()
+}
+
+// info reads TCP_INFO, and once the connection is closed (gone) what Close read last.
+func (c *decoyConn) info(raw syscall.RawConn) (info *unix.TCPInfo, gone bool) {
+	if info = tcpInfo(raw); info != nil {
+		return info, false
+	}
+	return c.closing.Load(), true
+}
+
 func (c *decoyConn) Write(p []byte) (int, error) {
-	if !c.first {
+	if !c.started.CompareAndSwap(false, true) {
 		return c.Conn.Write(p)
 	}
-	c.first = false
 	plan, ok, err := buildDecoyPlan(p, c.opt)
 	if err != nil {
 		return 0, err
@@ -95,32 +163,13 @@ func (c *decoyConn) Write(p []byte) (int, error) {
 		return 0, err
 	}
 	addr, _ := c.RemoteAddr().(*net.TCPAddr)
-	start := tcpInfo(raw)
-	sent := 0
-	probe := 0
-	var probed probeResult
-	if c.opt.mode == dropAuto && addr != nil {
-		probe = hops.probeTTL(addr.IP.String())
-	}
-	if probe > 0 {
-		var b []byte
-		if b, plan, ok = plan.splitFirst(); ok {
-			probed = probeSend(raw, c.Conn, b, probe, c.ipv6)
-			if probed == probeFailed {
-				c.Conn.Close()
-				return 0, errors.New("finalmask decoy: the hop probe failed")
-			}
-			sent = len(b)
-			hops.learn(addr.IP.String(), probe, probed == probeReached)
-			errors.LogInfo(c.ctx, "finalmask decoy: probe with TTL ", probe, " to ", c.RemoteAddr(), probed)
-		}
-	}
-	drop := c.pickDrop(addr)
+	drop := c.pickDrop()
 	if !drop.usable(c.ipv6) {
 		errors.LogWarning(c.ctx, "finalmask decoy: no way to drop the decoy is known for ", c.RemoteAddr(), ", sent unchanged")
-		n, err := c.Conn.Write(p[sent:])
-		return sent + n, err
+		return c.Conn.Write(p)
 	}
+	start := tcpInfo(raw)
+	sent := 0
 	if len(plan.pre) > 0 {
 		n, err := c.Conn.Write(plan.pre)
 		sent += n
@@ -128,24 +177,69 @@ func (c *decoyConn) Write(p []byte) (int, error) {
 			return sent, err
 		}
 	}
+	c.used, c.end, c.sent = drop.ttl, len(plan.pre)+len(plan.real), time.Now()
+	if c.opt.mode == dropAuto && drop.kind == dropTTL {
+		// set before the send: the server's answer can arrive before decoySend returns.
+		// Not when the decoy carries the real session ID (methods sni and record).
+		if sid := helloSessionID(plan.decoy); sid != nil && !bytes.Equal(sid, helloSessionID(p)) {
+			c.sid.Store(&sid)
+		}
+	}
 	if err := decoySend(raw, addr, plan.real, plan.decoy, drop, c.ipv6); err != nil {
 		c.Conn.Close()
 		return sent, err
 	}
 	sent += len(plan.real)
-	errors.LogDebug(c.ctx, "finalmask decoy: ", plan.how, " decoy sent with ", drop)
-	go c.watchDecoy(raw, start, drop, addr, len(plan.real), probed == probeDied)
+	if strings.Contains(plan.how, "(") {
+		// a fallback: its decoy may show a random name and not the configured one
+		errors.LogWarning(c.ctx, "finalmask decoy: fell back to ", plan.how, " for ", c.RemoteAddr(), ", decoy sent with ", drop)
+	} else {
+		errors.LogDebug(c.ctx, "finalmask decoy: ", plan.how, " decoy sent with ", drop)
+	}
+	go c.watchDecoy(raw, start, drop, len(plan.real))
 	if len(plan.tail) > 0 {
 		n, err := c.Conn.Write(plan.tail)
 		sent += n
 		if err != nil {
-			return sent, err
+			// a re-framed plan sends more bytes than p holds
+			return min(sent, len(p)), err
 		}
 	}
 	return len(p), nil
 }
 
-func (c *decoyConn) pickDrop(addr *net.TCPAddr) decoyDrop {
+// Read checks the server's first answer: a TLS 1.3 ServerHello echoes the session ID of the
+// ClientHello it answers, so the decoy's ID means the decoy reached the server. The client
+// then aborts the handshake before watchDecoy can see the decoy acked. Another ID than the
+// real one proves nothing: a TLS 1.2 server picks its own.
+func (c *decoyConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		if sid := c.sid.Swap(nil); sid != nil {
+			if bytes.Equal(helloSessionID(p[:n]), *sid) {
+				errors.LogWarning(c.ctx, "finalmask decoy: ", c.RemoteAddr(), " answered the decoy ClientHello, its TTL is too high")
+				c.reportReached(dropTTL)
+			}
+		}
+	}
+	return n, err
+}
+
+// reportReached tells the TTL cache, once per connection, that the decoy sent with kind got
+// to the server: a TTL is lowered, IP options are not used on this path again.
+func (c *decoyConn) reportReached(kind dropMode) {
+	if !c.reported.CompareAndSwap(false, true) {
+		return
+	}
+	switch kind {
+	case dropTTL:
+		ttls.reached(c.key, c.used)
+	case dropOptions:
+		ttls.optionsReached(c.key)
+	}
+}
+
+func (c *decoyConn) pickDrop() decoyDrop {
 	switch c.opt.mode {
 	case dropTTL:
 		return decoyDrop{kind: dropTTL, ttl: c.opt.ttl}
@@ -154,67 +248,253 @@ func (c *decoyConn) pickDrop(addr *net.TCPAddr) decoyDrop {
 	case dropMD5:
 		return decoyDrop{kind: dropMD5}
 	}
-	if addr == nil {
-		return decoyDrop{}
+	if ttl := c.autoTTL(); ttl > 0 {
+		return decoyDrop{kind: dropTTL, ttl: ttl}
 	}
-	return hops.drop(addr.IP.String(), c.ipv6, md5Works())
+	if c.opt.noopFallback && !c.ipv6 && ttls.optionsWork(c.key) {
+		return decoyDrop{kind: dropOptions}
+	}
+	return decoyDrop{}
 }
 
 type outcome int
 
 const (
-	outcomeUnknown outcome = iota
-	outcomeDropped
+	outcomeDropped outcome = iota
 	outcomeReached
 )
 
 func (o outcome) String() string {
-	return [...]string{"unknown", "dropped before the server", "reached the server"}[o]
+	return [...]string{"dropped before the server", "reached the server"}[o]
 }
 
-func classify(before, after *unix.TCPInfo, probeDied bool) outcome {
-	bytes := after.Bytes_retrans - before.Bytes_retrans
-	segs := after.Total_retrans - before.Total_retrans
-	if probeDied {
-		switch {
-		case bytes > 1:
-			return outcomeDropped
-		case bytes == 1:
-			return outcomeReached
-		}
-		return outcomeUnknown
-	}
-	if bytes == 0 && segs == 0 {
+func classify(before, after *unix.TCPInfo) outcome {
+	if after.Bytes_retrans == before.Bytes_retrans && after.Total_retrans == before.Total_retrans {
 		return outcomeReached
 	}
 	return outcomeDropped
 }
 
-func (c *decoyConn) watchDecoy(raw syscall.RawConn, before *unix.TCPInfo, drop decoyDrop, addr *net.TCPAddr, n int, probeDied bool) {
+// watchDecoy waits until the server acked the stream up to c.end, the last decoy byte counted
+// from before, and tells from the retransmit counters whether it acked the decoy itself.
+// Bytes later in the stream may still be unacked then: a client whose handshake the decoy
+// broke sends an alert and closes.
+func (c *decoyConn) watchDecoy(raw syscall.RawConn, before *unix.TCPInfo, drop decoyDrop, n int) {
 	if before == nil {
 		return
+	}
+	last := before
+	if c.opt.mode == dropAuto {
+		defer func() { c.verdict(raw, before, last) }()
 	}
 	wait := 5 * time.Millisecond
 	deadline := time.Now().Add(decoyAckWait)
 	for time.Now().Before(deadline) {
-		info := tcpInfo(raw)
+		info, gone := c.info(raw)
 		if info == nil {
 			return
 		}
-		if info.Unacked == 0 && info.Notsent_bytes == 0 {
-			o := classify(before, info, probeDied)
+		last = info
+		if info.Bytes_acked-before.Bytes_acked >= uint64(c.end) {
+			o := classify(before, info)
 			if o == outcomeReached {
 				errors.LogWarning(c.ctx, "finalmask decoy: the ", n, " byte decoy sent with ", drop, " reached ", c.RemoteAddr(), ", this connection carried the decoy")
-				if c.opt.mode == dropAuto && addr != nil {
-					hops.reached(addr.IP.String(), drop)
+				if c.opt.mode == dropAuto {
+					c.reportReached(drop.kind)
 				}
 			} else {
 				errors.LogDebug(c.ctx, "finalmask decoy: the decoy sent with ", drop, " to ", c.RemoteAddr(), ": ", o)
 			}
 			return
 		}
+		if gone || info.State == unix.BPF_TCP_CLOSE {
+			return
+		}
 		time.Sleep(wait)
 		wait = min(2*wait, 100*time.Millisecond)
+	}
+}
+
+// verdict tells the TTL cache whether the connection lived after the decoy, starting from
+// info, the last TCP_INFO seen: server data means the TTL worked; a reset, a close or
+// decoyVerdictWait without any data means it failed (a middlebox may drop and not reset).
+// Freedom splices the raw fd past decoyConn.Read, so only TCP_INFO can tell.
+func (c *decoyConn) verdict(raw syscall.RawConn, before, info *unix.TCPInfo) {
+	wait := decoyPoll
+	deadline := time.Now().Add(decoyVerdictWait)
+	gone := false
+	for {
+		closed := gone || info == nil || info.State == unix.BPF_TCP_CLOSE || info.State == unix.BPF_TCP_CLOSE_WAIT
+		var got uint64
+		if info != nil {
+			got = info.Bytes_received - before.Bytes_received
+		}
+		switch {
+		// a FIN counts as one byte received, unless we closed first
+		case got > 1 || got == 1 && (!closed || gone && info.State == unix.BPF_TCP_ESTABLISHED):
+			ttls.worked(c.key)
+			return
+		case closed, !time.Now().Before(deadline):
+			if c.reported.Load() {
+				// the decoy reached the server: the margin already took it
+				return
+			}
+			// our own close before any answer says nothing about the TTL, unless the server had
+			// not even acked the ClientHello for a second: that is a silent drop
+			if gone && got == 0 && info != nil && info.State == unix.BPF_TCP_ESTABLISHED &&
+				(info.Bytes_acked-before.Bytes_acked >= uint64(c.end) || time.Since(c.sent) < time.Second) {
+				return
+			}
+			errors.LogInfo(c.ctx, "finalmask decoy: ", c.RemoteAddr(), " sent no data after the decoy, closed: ", closed)
+			ttls.failed(c.key, c.used)
+			return
+		}
+		time.Sleep(wait)
+		// short steps: an fd closed right after the server data reads as a failure
+		wait = min(2*wait, 5*time.Millisecond)
+		info, gone = c.info(raw)
+	}
+}
+
+// hopSocketHook sees every probe socket before its connect; tests only.
+var hopSocketHook func(fd int)
+
+// probeFD lets the registered dialer controllers set up a probe socket as they do the real
+// one: on Android that is where an embedder protects its sockets from the VPN.
+type probeFD int
+
+func (p probeFD) Control(f func(fd uintptr)) error { f(uintptr(p)); return nil }
+
+func (p probeFD) Read(func(fd uintptr) bool) error {
+	return errors.New("finalmask decoy: a hop probe is not read")
+}
+
+func (p probeFD) Write(func(fd uintptr) bool) error {
+	return errors.New("finalmask decoy: a hop probe is not written")
+}
+
+// measureHop returns the server hop: the lowest TTL whose SYN to remote completes, 0 when
+// none does in hopWait, -1 when the real socket is closed already. The probes copy the mark,
+// the device and the local IP of the real socket, so they take its route, and never send data.
+func measureHop(ctx context.Context, raw syscall.RawConn, remote *net.TCPAddr, ipv6 bool) int {
+	var mark int
+	var dev string
+	var local unix.Sockaddr
+	var err error
+	if cerr := raw.Control(func(fd uintptr) {
+		if mark, err = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_MARK); err == nil {
+			if dev, err = unix.GetsockoptString(int(fd), unix.SOL_SOCKET, unix.SO_BINDTODEVICE); err == nil {
+				local, err = unix.Getsockname(int(fd))
+			}
+		}
+	}); cerr != nil {
+		return -1
+	} else if err != nil {
+		return 0
+	}
+	family, to := unix.AF_INET, unix.Sockaddr(&unix.SockaddrInet4{Port: remote.Port})
+	switch sa := local.(type) {
+	case *unix.SockaddrInet4:
+		sa.Port = 0
+		copy(to.(*unix.SockaddrInet4).Addr[:], remote.IP.To4())
+	case *unix.SockaddrInet6:
+		sa.Port = 0
+		family, to = unix.AF_INET6, &unix.SockaddrInet6{Port: remote.Port}
+		copy(to.(*unix.SockaddrInet6).Addr[:], remote.IP.To16())
+	default:
+		return 0
+	}
+	network := "tcp4"
+	if family == unix.AF_INET6 {
+		network = "tcp6"
+	}
+	internet.ControllersLock.Lock()
+	controllers := slices.Clone(internet.Controllers)
+	internet.ControllersLock.Unlock()
+	level, opt := ttlSockopt(ipv6)
+	fds := make([]int, 0, hopMost*hopTries)
+	defer func() {
+		for _, fd := range fds {
+			// linger 0: a reset, so no probe stays half open at the server or in TIME_WAIT
+			_ = unix.SetsockoptLinger(fd, unix.SOL_SOCKET, unix.SO_LINGER, &unix.Linger{Onoff: 1})
+			unix.Close(fd)
+		}
+	}()
+	for i := range hopMost * hopTries {
+		ttl := i/hopTries + 1
+		fd, err := unix.Socket(family, unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
+		if err != nil {
+			return 0
+		}
+		fds = append(fds, fd)
+		for _, ctl := range controllers {
+			if err = ctl(network, remote.String(), probeFD(fd)); err != nil {
+				return 0
+			}
+		}
+		// a controller may have marked it already, with a privilege this process lacks
+		if got, _ := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_MARK); got != mark {
+			if err = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_MARK, mark); err != nil {
+				// a mark set by a privileged helper: an unmarked probe could take another route
+				errors.LogWarning(ctx, "finalmask decoy: can't copy the socket mark ", mark, " to the hop probes (", err, "), the hop can't be measured: set a fixed ttl")
+			}
+		}
+		if err == nil && dev != "" {
+			err = unix.BindToDevice(fd, dev)
+		}
+		if err == nil {
+			err = unix.Bind(fd, local)
+		}
+		if err == nil {
+			err = unix.SetsockoptInt(fd, level, opt, ttl)
+		}
+		if err == nil && hopSocketHook != nil {
+			hopSocketHook(fd)
+		}
+		if err == nil {
+			err = unix.Connect(fd, to)
+		}
+		if err != nil && err != unix.EINPROGRESS {
+			return 0
+		}
+	}
+	return pollHop(fds)
+}
+
+// pollHop returns the lowest TTL (fds[i] has TTL i/hopTries+1) whose connect completed. After the
+// first one it waits at most hopSettle for a lower one.
+func pollHop(fds []int) int {
+	polls := make([]unix.PollFd, len(fds))
+	for i, fd := range fds {
+		polls[i] = unix.PollFd{Fd: int32(fd), Events: unix.POLLOUT}
+	}
+	hop := 0
+	deadline := time.Now().Add(hopWait)
+	for {
+		lower := polls
+		if hop > 0 {
+			lower = polls[:(hop-1)*hopTries]
+		}
+		left := time.Until(deadline)
+		if left <= 0 || !slices.ContainsFunc(lower, func(p unix.PollFd) bool { return p.Fd >= 0 }) {
+			return hop
+		}
+		if _, err := unix.Poll(polls, int(left.Milliseconds())+1); err != nil && err != unix.EINTR {
+			return hop
+		}
+		for i := range polls {
+			p := &polls[i]
+			if p.Fd < 0 || p.Revents == 0 {
+				continue
+			}
+			if e, err := unix.GetsockoptInt(int(p.Fd), unix.SOL_SOCKET, unix.SO_ERROR); err == nil && e == 0 && (hop == 0 || i/hopTries+1 < hop) {
+				if hop == 0 && time.Until(deadline) > hopSettle {
+					deadline = time.Now().Add(hopSettle)
+				}
+				hop = i/hopTries + 1
+			}
+			p.Fd = -1
+		}
 	}
 }
 
@@ -241,25 +521,6 @@ func md5Sig(ip net.IP, key []byte) *unix.TCPMD5Sig {
 
 func setMD5(fd int, ip net.IP, key []byte) error {
 	return unix.SetsockoptTCPMD5Sig(fd, unix.IPPROTO_TCP, unix.TCP_MD5SIG, md5Sig(ip, key))
-}
-
-var md5State atomic.Int32
-
-func md5Works() bool {
-	if s := md5State.Load(); s != 0 {
-		return s > 0
-	}
-	ok := false
-	if fd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0); err == nil {
-		ok = setMD5(fd, net.IP{127, 0, 0, 1}, md5Key) == nil
-		unix.Close(fd)
-	}
-	if ok {
-		md5State.Store(1)
-	} else {
-		md5State.Store(-1)
-	}
-	return ok
 }
 
 type socketState struct {
@@ -318,10 +579,9 @@ func withDrop(raw syscall.RawConn, addr *net.TCPAddr, drop decoyDrop, ipv6 bool,
 	if ctlErr != nil {
 		return errors.New("finalmask decoy: failed to set up ", drop).Base(ctlErr)
 	}
+	// restored right after send returns: send has swapped the real bytes in, and a
+	// retransmit or loss probe from here on must carry them with the normal TTL
 	sendErr := send()
-	if sendErr == nil {
-		waitSent(raw)
-	}
 	var rerr error
 	if err := raw.Control(func(fd uintptr) { rerr = drop.restore(int(fd), ip, ipv6, st) }); err != nil {
 		rerr = err
@@ -348,49 +608,14 @@ func decoySend(raw syscall.RawConn, addr *net.TCPAddr, real, decoy []byte, drop 
 		if err := buf.send(raw); err != nil {
 			return err
 		}
-		waitSent(raw)
+		if !waitSent(raw) {
+			// still queued on this host: overwritten now, the real bytes would leave in the
+			// decoy's packet, with its TTL
+			return errors.New("finalmask decoy: the decoy was not sent within ", decoyQueueWait, ", connection closed")
+		}
 		copy(buf.mem, real)
 		return nil
 	})
-}
-
-type probeResult int
-
-const (
-	probeNone probeResult = iota
-	probeReached
-	probeDied
-	probeFailed
-)
-
-func (r probeResult) String() string {
-	return [...]string{"", " reached the server", " died on the way", " failed"}[r]
-}
-
-func probeSend(raw syscall.RawConn, conn net.Conn, b []byte, ttl int, ipv6 bool) probeResult {
-	err := withDrop(raw, nil, decoyDrop{kind: dropTTL, ttl: ttl}, ipv6, func() error {
-		_, err := conn.Write(b)
-		return err
-	})
-	if err != nil {
-		return probeFailed
-	}
-	wait := decoyProbeFloor
-	if info := tcpInfo(raw); info != nil {
-		wait += 2 * time.Duration(info.Rtt) * time.Microsecond
-	}
-	deadline := time.Now().Add(wait)
-	for time.Now().Before(deadline) {
-		info := tcpInfo(raw)
-		if info == nil {
-			return probeFailed
-		}
-		if info.Unacked == 0 {
-			return probeReached
-		}
-		time.Sleep(decoyPoll)
-	}
-	return probeDied
 }
 
 // decoyBuffer holds the decoy in pages the queued skb keeps referencing: a memfd sent with
@@ -518,14 +743,18 @@ func spliceDecoy(raw syscall.RawConn, pipe [2]int, mem []byte) error {
 
 // waitSent returns once TCP sent everything queued and the driver freed every sent copy
 // (SK_MEMINFO_WMEM_ALLOC back to 0). Virtual devices such as veth free it before the peer
-// reads the pages, so a short settle follows.
-func waitSent(raw syscall.RawConn) {
-	waitUnsent(raw)
+// reads the pages, so a short settle follows. False: still queued after decoyQueueWait.
+func waitSent(raw syscall.RawConn) bool {
+	sent := waitUnsent(raw)
 	deadline := time.Now().Add(decoyQueueWait)
-	for wmemAlloc(raw) > 0 && time.Now().Before(deadline) {
+	for wmemAlloc(raw) > 0 {
+		if !time.Now().Before(deadline) {
+			return false
+		}
 		time.Sleep(decoyPoll)
 	}
 	time.Sleep(decoySettle)
+	return sent
 }
 
 func wmemAlloc(raw syscall.RawConn) int {
@@ -541,16 +770,18 @@ func wmemAlloc(raw syscall.RawConn) int {
 	return v
 }
 
-func waitUnsent(raw syscall.RawConn) {
+// waitUnsent returns once TCP has sent everything written. False: not within decoyQueueWait.
+func waitUnsent(raw syscall.RawConn) bool {
 	deadline := time.Now().Add(decoyQueueWait)
 	for time.Now().Before(deadline) {
 		unsent := 0
 		var err error
 		if cerr := raw.Control(func(fd uintptr) { unsent, err = unix.IoctlGetInt(int(fd), unix.SIOCOUTQNSD) }); cerr != nil || err != nil || unsent == 0 {
-			return
+			return true
 		}
 		time.Sleep(decoyPoll)
 	}
+	return false
 }
 
 func tcpInfo(raw syscall.RawConn) *unix.TCPInfo {
