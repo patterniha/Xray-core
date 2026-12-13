@@ -2,7 +2,15 @@
 
 package internet
 
-import "github.com/xtls/xray-core/common/net"
+import (
+	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/transport/internet/decoy"
+)
+
+func newEmbedConn(net.Conn, *decoy.Option) (net.Conn, error) {
+	return nil, errors.New("Decoy222 embed needs a socket")
+}
 
 // newDialModeConn is a no-op where the raw socket is unavailable: the "oob" and "ttl"
 // dialModes stay legal values, but nothing is applied.

@@ -25,6 +25,7 @@ const (
 	decoyRecord
 	decoyHello
 	decoyHex
+	decoyEmbed
 )
 
 type dropMode int
@@ -56,7 +57,7 @@ type Controller = func(network, address string, c syscall.RawConn) error
 type Option = decoyOption
 
 var (
-	methodNames = map[string]decoyMethod{"clienthello": decoyHello, "hellostart": decoySNI, "fullhello": decoyRecord, "hostname": decoyName, "hex": decoyHex}
+	methodNames = map[string]decoyMethod{"clienthello": decoyHello, "hellostart": decoySNI, "fullhello": decoyRecord, "hostname": decoyName, "hex": decoyHex, "embed": decoyEmbed}
 	dropNames   = map[string]dropMode{"auto": dropAuto, "auto-ipopt": dropAuto, "ipopt": dropOptions, "md5": dropMD5}
 )
 
@@ -65,10 +66,13 @@ var (
 //   - method, what the decoy replaces: clienthello (default, a separate small ClientHello),
 //     fullhello (the whole ClientHello, renamed), hellostart (the ClientHello up to the end
 //     of its server name, renamed), hostname (the server name bytes only), hex (like
-//     clienthello, the decoy being the given bytes)
+//     clienthello, the decoy being the given bytes), embed (the decoy rides in an extension of
+//     the real ClientHello and the bytes before it leave with a low TTL, so it is the first
+//     data a middlebox sees; any OS, needs TLS or REALITY with a uTLS fingerprint)
 //   - drop, how the decoy dies before the server: auto (a TTL measured per server),
 //     auto-ipopt (auto, or IPv4 options when no TTL can work), 1..255 (that TTL), ipopt
-//     (IPv4 options, no IPv6), md5 (a TCP MD5 signature)
+//     (IPv4 options, no IPv6), md5 (a TCP MD5 signature); with embed, the TTL of the
+//     bytes before the decoy: auto (1) or 1..255
 //   - name: the decoy SNI; with the method hex, the decoy's own bytes in hex (6 or more); when they
 //     are a ClientHello, its random, session ID and key shares are new on each connection
 func Parse(spec string) (*Option, bool) {
@@ -87,6 +91,9 @@ func Parse(spec string) (*Option, bool) {
 	} else if ttl, err := strconv.Atoi(word); err == nil && ttl >= 1 && ttl <= 255 && strconv.Itoa(ttl) == word {
 		o.mode, o.ttl = dropTTL, ttl
 	} else {
+		return nil, false
+	}
+	if o.method == decoyEmbed && (o.mode == dropOptions || o.mode == dropMD5 || o.noopFallback) {
 		return nil, false
 	}
 	if o.method == decoyHex {
@@ -109,6 +116,19 @@ func NewConn(conn gonet.Conn, opt *Option, controllers []Controller) (gonet.Conn
 	o.controllers = controllers
 	return newDecoyConn(conn, &o)
 }
+
+func (o *Option) Embedded() bool { return o.method == decoyEmbed }
+
+func (o *Option) Strict() bool { return o.strict }
+
+func (o *Option) EmbedTTL() int {
+	if o.mode == dropTTL {
+		return o.ttl
+	}
+	return 1
+}
+
+func (o *Option) EmbedHello() ([]byte, error) { return freshHello(o.decoy) }
 
 // ValidName: crypto/tls sends no SNI for an IP address and trims a trailing dot.
 func ValidName(name string) bool {

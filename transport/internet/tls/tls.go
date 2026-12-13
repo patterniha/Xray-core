@@ -11,6 +11,7 @@ import (
 
 	utls "github.com/refraction-networking/utls"
 	"github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/utils"
 )
@@ -204,8 +205,45 @@ func (c *UConn) ConnectionState() tls.ConnectionState {
 	return state
 }
 
+// EmbedDecoy serves dialMode "Decoy222.embed": when c, or a connection it wraps, carries a
+// decoy ClientHello, it goes into a private-use extension at the end of u's ClientHello.
+func EmbedDecoy(c net.Conn, u *utls.UConn) error {
+	for {
+		if d, ok := c.(interface{ EmbeddedDecoy() []byte }); ok {
+			if u.ClientHelloID == utls.HelloGolang {
+				return nil
+			}
+			// building writes the fingerprint's ALPN into the config, which
+			// WebsocketHandshakeContext reads before it builds
+			config := *utils.AccessField[*utls.Config](u, "config")
+			defer func(protos []string) { config.NextProtos = protos }(config.NextProtos)
+			if err := u.BuildHandshakeState(); err != nil {
+				return err
+			}
+			at := len(u.Extensions)
+			if at > 0 {
+				if _, psk := u.Extensions[at-1].(utls.PreSharedKeyExtension); psk {
+					at--
+				}
+			}
+			var id [1]byte
+			_, _ = rand.Read(id[:])
+			u.Extensions = slices.Insert(u.Extensions, at, utls.TLSExtension(&utls.GenericExtension{Id: 0xff02 + uint16(id[0])%0xfd, Data: d.EmbeddedDecoy()}))
+			return u.BuildHandshakeState()
+		}
+		r, ok := c.(interface{ RawConn() net.Conn })
+		if !ok {
+			return nil
+		}
+		c = r.RawConn()
+	}
+}
+
 func UClient(c net.Conn, config *tls.Config, fingerprint *utls.ClientHelloID) net.Conn {
 	utlsConn := utls.UClient(c, copyConfig(config), *fingerprint)
+	if err := EmbedDecoy(c, utlsConn); err != nil {
+		errors.LogWarningInner(context.Background(), err, "Decoy222 embed: the ClientHello carries no decoy")
+	}
 	return &UConn{UConn: utlsConn}
 }
 

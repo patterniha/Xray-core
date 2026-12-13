@@ -161,6 +161,9 @@ func UClient(c net.Conn, config *Config, ctx context.Context, dest net.Destinati
 		return nil, errors.New("REALITY: failed to get fingerprint")
 	}
 	uConn.UConn = utls.UClient(c, utlsConfig, *fingerprint)
+	if err := tls.EmbedDecoy(c, uConn.UConn); err != nil {
+		errors.LogWarningInner(ctx, err, "Decoy222 embed: the ClientHello carries no decoy")
+	}
 	{
 		uConn.BuildHandshakeState()
 		hello := uConn.HandshakeState.Hello

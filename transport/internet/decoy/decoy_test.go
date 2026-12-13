@@ -236,6 +236,8 @@ func TestParse(t *testing.T) {
 		{"strict.fullhello.17.chatgpt.com", decoyOption{method: decoyRecord, mode: dropTTL, ttl: 17, strict: true, decoy: "chatgpt.com"}},
 		{"strict.auto.chatgpt.com", decoyOption{method: decoyHello, strict: true, decoy: "chatgpt.com"}},
 		{"auto.ChatGPT.COM", decoyOption{method: decoyHello, decoy: "chatgpt.com"}},
+		{"embed.auto.chatgpt.com", decoyOption{method: decoyEmbed, decoy: "chatgpt.com"}},
+		{"strict.embed.3.chatgpt.com", decoyOption{method: decoyEmbed, mode: dropTTL, ttl: 3, strict: true, decoy: "chatgpt.com"}},
 		// a name that starts like a method or a drop is still a name, after the drop
 		{"auto.hostname.md5.example.com", decoyOption{method: decoyHello, decoy: "hostname.md5.example.com"}},
 	} {
@@ -247,7 +249,10 @@ func TestParse(t *testing.T) {
 	if o, ok := Parse("hex.17.474554202F20"); !ok || o.method != decoyHex || string(o.raw) != "GET / " {
 		t.Errorf("hex: got %+v, %v", o, ok)
 	}
-	for _, bad := range []string{"hex.auto.4745542", "hex.auto.4745542F20", "hex.auto.chatgpt.com", "hex.auto.", "", "auto", "auto.", "chatgpt.com", "0.a.com", "256.a.com", "fast.a.com", "hellostart.a.com", "hellostart", "hello.auto.a.com", "sni.auto.a.com", "strict", "strict.auto", "auto.1.2.3.4", "auto.a.com.", "auto.a b.com", "md5", "HELLO.auto.a.com", "+5.a.com", "017.a.com"} {
+	if o, _ := Parse("embed.auto.a.com"); o.EmbedTTL() != 1 || !o.Embedded() {
+		t.Errorf("embed auto: ttl %d", o.EmbedTTL())
+	}
+	for _, bad := range []string{"hex.auto.4745542", "hex.auto.4745542F20", "hex.auto.chatgpt.com", "hex.auto.", "embed.md5.a.com", "embed.ipopt.a.com", "embed.auto-ipopt.a.com", "embed.a.com", "", "auto", "auto.", "chatgpt.com", "0.a.com", "256.a.com", "fast.a.com", "hellostart.a.com", "hellostart", "hello.auto.a.com", "sni.auto.a.com", "strict", "strict.auto", "auto.1.2.3.4", "auto.a.com.", "auto.a b.com", "md5", "HELLO.auto.a.com", "+5.a.com", "017.a.com"} {
 		if _, ok := Parse(bad); ok {
 			t.Errorf("%q must be refused", bad)
 		}

@@ -43,15 +43,15 @@ func setTTL(h windows.Handle, ttl int) error {
 	return windows.SetsockoptInt(h, windows.IPPROTO_IP, windows.IP_TTL, ttl)
 }
 
-func info(h windows.Handle) string {
+func info(h windows.Handle) (string, uint32) {
 	var in uint32
 	var out tcpInfo
 	var n uint32
 	err := windows.WSAIoctl(h, sioTCPInfo, (*byte)(unsafe.Pointer(&in)), 4, (*byte)(unsafe.Pointer(&out)), uint32(unsafe.Sizeof(out)), &n, nil, 0)
 	if err != nil {
-		return "tcpinfo error: " + err.Error()
+		return "tcpinfo error: " + err.Error(), 0
 	}
-	return fmt.Sprintf("rtt=%dus bytesOut=%d bytesRetrans=%d timeouts=%d inFlight=%d", out.RttUs, out.BytesOut, out.BytesRetrans, out.Timeouts, out.InFlight)
+	return fmt.Sprintf("rtt=%dus bytesOut=%d bytesRetrans=%d timeouts=%d inFlight=%d", out.RttUs, out.BytesOut, out.BytesRetrans, out.Timeouts, out.InFlight), out.BytesRetrans
 }
 
 func plain(h windows.Handle, c *net.TCPConn, ttl, def int) error {
@@ -110,11 +110,11 @@ func transmit(wait time.Duration) func(h windows.Handle, c *net.TCPConn, ttl, de
 	}
 }
 
-func run(name string, ttl int, send func(h windows.Handle, c *net.TCPConn, ttl, def int) error) string {
+func run(name string, ttl int, send func(h windows.Handle, c *net.TCPConn, ttl, def int) error) (string, uint32) {
 	conn, err := net.DialTimeout("tcp4", *target+":80", 5*time.Second)
 	if err != nil {
 		fmt.Printf("[%s ttl=%d] dial error: %v\n", name, ttl, err)
-		return ""
+		return "", 0
 	}
 	defer conn.Close()
 	c := conn.(*net.TCPConn)
@@ -125,7 +125,7 @@ func run(name string, ttl int, send func(h windows.Handle, c *net.TCPConn, ttl, 
 	start := time.Now()
 	if err := send(h, c, ttl, def); err != nil {
 		fmt.Printf("[%s ttl=%d] send error: %v\n", name, ttl, err)
-		return ""
+		return "", 0
 	}
 	c.SetReadDeadline(time.Now().Add(10 * time.Second))
 	buf := make([]byte, 4096)
@@ -138,8 +138,9 @@ func run(name string, ttl int, send func(h windows.Handle, c *net.TCPConn, ttl, 
 	case bytes.Contains(buf[:n], []byte("/REAL--0000")):
 		got = "REAL"
 	}
-	fmt.Printf("[%s ttl=%d] server saw %s after %dms (default ttl %d, read err %v) %s\n", name, ttl, got, took, def, err, info(h))
-	return got
+	stats, resent := info(h)
+	fmt.Printf("[%s ttl=%d] server saw %s after %dms (default ttl %d, read err %v) %s\n", name, ttl, got, took, def, err, stats)
+	return got, resent
 }
 
 func main() {
@@ -151,9 +152,8 @@ func main() {
 	})
 	use := 0
 	for _, ttl := range []int{1, 2, 3, 4} {
-		before := time.Now()
-		got := run("plain-low-ttl", ttl, plain)
-		if got == "DECOY" && time.Since(before) > 150*time.Millisecond && use == 0 {
+		got, resent := run("plain-low-ttl", ttl, plain)
+		if got == "DECOY" && resent > 0 && use == 0 {
 			use = ttl
 		}
 	}

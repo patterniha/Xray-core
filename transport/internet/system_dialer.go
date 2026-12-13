@@ -77,6 +77,14 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
 			errors.LogWarning(ctx, `dialMode "Decoy222" acts on TCP only: UDP and QUIC connections (h3, Hysteria) are sent as they are`)
 		})
 	}
+	if dialOpts != nil && dialOpts.fakeSni != nil && dest.Network == net.Network_TCP && dialOpts.fakeSni.Embedded() {
+		embedded, err := newEmbedConn(conn, dialOpts.fakeSni)
+		if err != nil {
+			conn.Close()
+			return nil, err
+		}
+		return embedded, nil
+	}
 	if dialOpts != nil && dialOpts.fakeSni != nil && dest.Network == net.Network_TCP {
 		ControllersLock.Lock()
 		controllers := slices.Clone(Controllers)

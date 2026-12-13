@@ -16,6 +16,8 @@ jobs:
             goarch: arm64
           - goos: windows
             goarch: amd64
+          - goos: darwin
+            goarch: arm64
       fail-fast: false
 
     runs-on: ubuntu-latest
@@ -93,7 +95,13 @@ jobs:
           pktmon stop
           pktmon etl2pcap cap.etl --out cap.pcapng
           pktmon etl2txt cap.etl --out cap.txt
-          Get-Content cap.txt -TotalCount 400
+          $l = Get-Content cap.txt
+          for ($i = 1; $i -lt $l.Count; $i++) {
+            if ($l[$i] -match 'Flags \[' -and $l[$i-1] -match 'Component 1,') {
+              $t = if ($l[$i-1] -match ' (\d\d:\d\d:\d\d\.\d{6})') { $Matches[1] } else { '?' }
+              $t + ' ' + ($l[$i] -replace '^.*?length \d+: ', '')
+            }
+          }
 
       - name: Upload capture
         continue-on-error: true

@@ -214,14 +214,14 @@ func (c *SocketConfig) Build() (*internet.SocketConfig, error) {
 	}
 
 	// a "Decoy222" dialMode is checked here: at dial time its error is only an info line per connection
-	spoof, err := internet.CheckDialMode(c.DialMode)
+	spoof, anyOS, err := internet.CheckDialMode(c.DialMode)
 	if err != nil {
 		return nil, err
 	}
 	if spoof {
 		switch {
-		case runtime.GOOS != "linux" && runtime.GOOS != "android":
-			return nil, errors.New(`dialMode "Decoy222" works only on Linux and Android`)
+		case !anyOS && runtime.GOOS != "linux" && runtime.GOOS != "android":
+			return nil, errors.New(`dialMode "Decoy222" works only on Linux and Android, except its embed method`)
 		case tfo > 0 || c.TcpMptcp:
 			return nil, errors.New(`dialMode "Decoy222" can't be combined with tcpFastOpen or tcpMptcp`)
 		case c.DialerProxy != "":

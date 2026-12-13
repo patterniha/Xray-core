@@ -89,16 +89,16 @@ type dialModeOptions struct {
 
 // CheckDialMode validates a dialMode that names "Decoy222" when the config is built, so a
 // typo fails the load and not every dial; any other value is passed through as before.
-// spoof reports a "Decoy222" option, which has needs of its own.
-func CheckDialMode(dialMode string) (spoof bool, err error) {
+// spoof reports a "Decoy222" option, which has needs of its own; anyOS its embed method.
+func CheckDialMode(dialMode string) (spoof, anyOS bool, err error) {
 	if !strings.Contains(strings.ToLower(dialMode), strings.ToLower(decoy222DialModeName)) {
-		return false, nil
+		return false, false, nil
 	}
 	opts, err := parseDialMode(dialMode)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
-	return opts.fakeSni != nil, nil
+	return opts.fakeSni != nil, opts.fakeSni != nil && opts.fakeSni.Embedded(), nil
 }
 
 // parseDialMode splits a dialMode into its ";"-separated options and parses each. Within
@@ -110,7 +110,7 @@ func parseDialMode(dialMode string) (*dialModeOptions, error) {
 	for _, entry := range strings.Split(dialMode, dialModeSeparator) {
 		if value, ok := strings.CutPrefix(entry, decoy222DialModeName+"."); ok {
 			if opts.fakeSni, ok = decoy.Parse(value); !ok || seen[decoy222DialModeName] {
-				return nil, errors.New(`invalid dialMode, want "Decoy222.[strict.][clienthello|fullhello|hellostart|hostname|hex.]<auto|auto-ipopt|1..255|ipopt|md5>.<domain or hex>" once: `, dialMode)
+				return nil, errors.New(`invalid dialMode, want "Decoy222.[strict.][clienthello|fullhello|hellostart|hostname|hex|embed.]<auto|auto-ipopt|1..255|ipopt|md5>.<domain or hex>" once: `, dialMode)
 			}
 			seen[decoy222DialModeName] = true
 			continue
