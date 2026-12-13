@@ -36,12 +36,6 @@ const dialModeSeparator = ";"
 // connection's remote IP is IPv4; "oob6"/"ttl6" only when it is IPv6. "oob" can't be
 // combined with "oob4"/"oob6", nor "ttl" with "ttl4"/"ttl6", e.g. "oob4.0,0;oob6.5,_,8"
 // sends oob.0,0 on IPv4 and oob.5,_,8 on IPv6.
-//
-// "Decoy222.[strict.][<method>.]<drop>.<name>" sends, before a TLS ClientHello, a decoy whose
-// SNI is <name> and that reaches the middlebox but dies before the server; the kernel's
-// retransmission then carries the real ClientHello. Linux and Android, no root; see
-// decoy.Parse for the parts: "Decoy222.auto.chatgpt.com", "Decoy222.fullhello.17.chatgpt.com".
-// Not with "oob" or "ttl", and not under a finalmask that splits the ClientHello (fragment).
 const (
 	oobDialModeName      = "oob"
 	ttlDialModeName      = "ttl"
@@ -80,16 +74,13 @@ func (o dialModeOption) appliesTo(ipv6 bool) bool {
 	}
 }
 
-// dialModeOptions holds the parsed oob, ttl and Decoy222 options of a dialMode.
+// dialModeOptions holds the parsed oob and ttl options of a dialMode.
 type dialModeOptions struct {
 	oob     []dialModeOption
 	ttl     []dialModeOption
 	fakeSni *decoy.Option
 }
 
-// CheckDialMode validates a dialMode that names "Decoy222" when the config is built, so a
-// typo fails the load and not every dial; any other value is passed through as before.
-// spoof reports a "Decoy222" option, which has needs of its own; anyOS its embed method.
 func CheckDialMode(dialMode string) (spoof, anyOS bool, err error) {
 	if !strings.Contains(strings.ToLower(dialMode), strings.ToLower(decoy222DialModeName)) {
 		return false, false, nil

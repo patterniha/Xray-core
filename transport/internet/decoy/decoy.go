@@ -46,14 +46,12 @@ type decoyOption struct {
 	ttl          int
 	noopFallback bool
 	strict       bool
-	// controllers set up the hop probe sockets as the dialer set up the real one
+
 	controllers []Controller
 }
 
-// Controller is a dialer controller, as net.Dialer.Control takes it.
 type Controller = func(network, address string, c syscall.RawConn) error
 
-// Option is a parsed "Decoy222" dialMode option.
 type Option = decoyOption
 
 var (
@@ -61,20 +59,6 @@ var (
 	dropNames   = map[string]dropMode{"auto": dropAuto, "auto-ipopt": dropAuto, "ipopt": dropOptions, "md5": dropMD5}
 )
 
-// Parse reads what follows "Decoy222." in a dialMode: "[strict.][<method>.]<drop>.<name>".
-//   - strict: a connection that can't send the decoy as configured is closed, not sent unchanged
-//   - method, what the decoy replaces: clienthello (default, a separate small ClientHello),
-//     fullhello (the whole ClientHello, renamed), hellostart (the ClientHello up to the end
-//     of its server name, renamed), hostname (the server name bytes only), hex (like
-//     clienthello, the decoy being the given bytes), embed (the decoy rides in an extension of
-//     the real ClientHello and the bytes before it leave with a low TTL, so it is the first
-//     data a middlebox sees; any OS, needs TLS or REALITY with a uTLS fingerprint)
-//   - drop, how the decoy dies before the server: auto (a TTL measured per server),
-//     auto-ipopt (auto, or IPv4 options when no TTL can work), 1..255 (that TTL), ipopt
-//     (IPv4 options, no IPv6), md5 (a TCP MD5 signature); with embed, the TTL of the
-//     bytes before the decoy: auto (1) or 1..255
-//   - name: the decoy SNI; with the method hex, the decoy's own bytes in hex (6 or more); when they
-//     are a ClientHello, its random, session ID and key shares are new on each connection
 func Parse(spec string) (*Option, bool) {
 	o := &Option{method: decoyHello}
 	word, rest, _ := strings.Cut(spec, ".")
@@ -101,16 +85,13 @@ func Parse(spec string) (*Option, bool) {
 		o.raw, o.fresh = raw, freshSpans(raw)
 		return o, err == nil && len(raw) > tlsRecordHeader
 	}
-	// lower case: a filter may compare the name byte by byte
+
 	if o.decoy = strings.ToLower(rest); !ValidName(rest) {
 		return nil, false
 	}
 	return o, true
 }
 
-// NewConn wraps a dialed TCP connection: before its first write, a TLS ClientHello, the
-// decoy that opt describes goes out and dies before the server; the kernel's retransmission
-// carries the real bytes. controllers set up the hop probe sockets as the dialer did conn.
 func NewConn(conn gonet.Conn, opt *Option, controllers []Controller) (gonet.Conn, error) {
 	o := *opt
 	o.controllers = controllers
@@ -130,8 +111,6 @@ func (o *Option) EmbedTTL() int {
 
 func (o *Option) EmbedHello() ([]byte, error) { return freshHello(o.decoy) }
 
-// SplitName returns a ClientHello record as two TLS records cut in the middle of its
-// server name, nil when it has none: a filter that reads each packet finds no whole name.
 func SplitName(hello []byte) []byte {
 	start, end, ok := sniSpan(hello)
 	if !ok {
@@ -140,7 +119,6 @@ func SplitName(hello []byte) []byte {
 	return tlsRecordSplit(hello, (start+end)/2)
 }
 
-// ValidName: crypto/tls sends no SNI for an IP address and trims a trailing dot.
 func ValidName(name string) bool {
 	if name == "" || len(name) > 253 || gonet.ParseIP(name) != nil {
 		return false
@@ -185,8 +163,6 @@ func addU16(b []byte, at, delta int) { putU16(b, at, u16(b, at)+delta) }
 
 func tlsRecordEnd(b []byte) int { return tlsRecordHeader + u16(b, 3) }
 
-// helloSessionID returns the legacy session ID of a ClientHello or ServerHello record, nil
-// when b is too short to hold it or the ID is empty.
 func helloSessionID(b []byte) []byte {
 	if len(b) <= tlsSessionIDAt || b[0] != tlsHandshakeRecord {
 		return nil
@@ -412,8 +388,6 @@ func smallHello(name string) ([]byte, error) {
 	return append(head, body...), nil
 }
 
-// helloTemplate is a decoy ClientHello for one name, and the spans that change per
-// connection: random, session ID, X25519 key share.
 type helloTemplate struct {
 	hello []byte
 	fresh [][2]int
@@ -421,8 +395,6 @@ type helloTemplate struct {
 
 var helloTemplates sync.Map
 
-// freshHello returns a decoy ClientHello for name: built once (about 0.1 ms), then copied
-// with fresh random bytes in the spans a real client would change.
 func freshHello(name string) ([]byte, error) {
 	v, ok := helloTemplates.Load(name)
 	if !ok {
@@ -436,8 +408,6 @@ func freshHello(name string) ([]byte, error) {
 	return refreshed(t.hello, t.fresh), nil
 }
 
-// freshSpans returns the random, session ID and key share keys of a ClientHello record,
-// nil when h is not one.
 func freshSpans(h []byte) (spans [][2]int) {
 	defer func() {
 		if recover() != nil {
@@ -458,7 +428,7 @@ func freshSpans(h []byte) (spans [][2]int) {
 		if u16(h, q) != 51 {
 			continue
 		}
-		// key_share: list length, then group, key length, key
+
 		list := q + tlsExtensionHeader + 2
 		for k := list; k+4 <= list+u16(h, list-2); k += 4 + u16(h, k+2) {
 			add(k+4, k+4+u16(h, k+2))
@@ -479,8 +449,6 @@ func isChangeCipherSpec(p []byte) bool {
 	return len(p) == 6 && p[0] == 0x14 && p[3] == 0 && p[4] == 1
 }
 
-// secondHelloAt returns where a ClientHello record starts in p: 0, 6 after a
-// ChangeCipherSpec record, or -1.
 func secondHelloAt(p []byte) int {
 	at := 0
 	if len(p) > 6 && isChangeCipherSpec(p[:6]) {
@@ -499,7 +467,7 @@ func buildDecoyPlan(data []byte, o *decoyOption) (plan decoyPlan, ok bool, err e
 	}
 	nameOnly := func(how string) decoyPlan {
 		decoy := hostDecoy(end-start, o.decoy)
-		// "(...)" in how is logged as a warning
+
 		if !bytes.HasSuffix(decoy, []byte(o.decoy)) {
 			how += " (a random name: " + o.decoy + " does not fit the " + strconv.Itoa(end-start) + " bytes of the real one)"
 		}
@@ -524,8 +492,7 @@ func buildDecoyPlan(data []byte, o *decoyOption) (plan decoyPlan, ok bool, err e
 				whole := append(append([]byte{}, decoy...), data[end:recEnd]...)
 				if one := growHello(whole, end, tlsRecordHeader); framed != nil && one != nil {
 					n := len(one)
-					// the last byte, the same in both, goes out after the decoy: with data in flight
-					// behind the lost decoy the kernel resends at once, not after its 200 ms timer
+
 					if len(framed) == n && one[n-1] == framed[n-1] {
 						n--
 					}
@@ -545,7 +512,7 @@ func buildDecoyPlan(data []byte, o *decoyOption) (plan decoyPlan, ok bool, err e
 	case decoyHello:
 		decoy, herr := freshHello(o.decoy)
 		if herr != nil {
-			// for example a Go runtime that may not use X25519
+
 			return nameOnly("hostname (clienthello: no decoy ClientHello, " + herr.Error() + ")"), true, nil
 		}
 		framed := tlsRecordSplit(data, len(decoy))

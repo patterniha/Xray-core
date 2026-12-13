@@ -11,7 +11,6 @@ import (
 	"time"
 )
 
-// a second Close (very common: defer + explicit close) overwrites the good snapshot with nil.
 func TestDoubleCloseLosesSnapshot(t *testing.T) {
 	defer func(old *ttlCache) { ttls = old }(ttls)
 	ttls = newTTLCache()
@@ -38,15 +37,13 @@ func TestDoubleCloseLosesSnapshot(t *testing.T) {
 	}
 }
 
-// N parallel connections that all used the same TTL each raise the margin: one burst
-// moves the TTL N steps instead of one.
 func TestParallelReachesOvershoot(t *testing.T) {
 	defer func(old *ttlCache) { ttls = old }(ttls)
 	ttls = newTTLCache()
 	ttls.m["k"] = &ttlEntry{hop: 19, margin: ttlMargin, at: time.Now(), until: time.Now().Add(ttlLifetime)}
 	used := ttls.m["k"].ttl()
 	var wg sync.WaitGroup
-	for range 6 { // a browser opening 6 connections at once
+	for range 6 {
 		c := &decoyConn{opt: &decoyOption{mode: dropAuto}, ctx: context.Background(), key: "k", used: used}
 		wg.Add(1)
 		go func() { defer wg.Done(); c.reportReached(dropTTL) }()
@@ -57,8 +54,6 @@ func TestParallelReachesOvershoot(t *testing.T) {
 	}
 }
 
-// for a server 4..8 hops away, reaches can push margin >= hop: ttl() is 0, no decoy is
-// sent, so no failure can ever lower the margin, and re-measures carry it forward.
 func TestMarginAtHopIsPermanent(t *testing.T) {
 	c := newTTLCache()
 	now := time.Now()
@@ -78,8 +73,6 @@ func TestMarginAtHopIsPermanent(t *testing.T) {
 	t.Fatalf("stuck at TTL 0 after %d measurements", calls.Load())
 }
 
-// the client closing before the server answered (cancel, timeout of its own) counts as a
-// failure of the TTL, the same as a censor reset.
 func TestLocalCloseCountsAsFailure(t *testing.T) {
 	defer func(old *ttlCache) { ttls = old }(ttls)
 	ttls = newTTLCache()
@@ -90,7 +83,7 @@ func TestLocalCloseCountsAsFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close() // the server is alive, it just has not answered yet
+	defer s.Close()
 	c := &decoyConn{Conn: conn, opt: &decoyOption{mode: dropAuto}, ctx: context.Background(), key: "k"}
 	before := tcpInfo(raw)
 	c.Close()
@@ -100,24 +93,21 @@ func TestLocalCloseCountsAsFailure(t *testing.T) {
 	}
 }
 
-// a stale verdict from a connection sent before a re-measure lands on the new entry.
 func TestStaleFailAfterRemeasure(t *testing.T) {
 	c := newTTLCache()
 	now := time.Now()
 	c.now = func() time.Time { return now }
 	var calls atomic.Int32
-	c.decoyTTL("k", fakeHop(19, &calls)) // conn 1 and 2 send with TTL 17
+	c.decoyTTL("k", fakeHop(19, &calls))
 	now = now.Add(ttlLifetime + time.Second)
-	c.decoyTTL("k", fakeHop(25, &calls)) // route changed, new entry, TTL 23
-	c.failed("k", 17)                    // the old conns' verdicts arrive
+	c.decoyTTL("k", fakeHop(25, &calls))
+	c.failed("k", 17)
 	c.failed("k", 17)
 	if e := c.m["k"]; e.until.Sub(e.at) != ttlLifetime {
 		t.Fatalf("two verdicts about TTL 17 expired the fresh hop-25 entry: lifetime %v", e.until.Sub(e.at))
 	}
 }
 
-// a connection closed before its measurement ran makes the path "unmeasurable" for
-// ttlRetry: every connection in that window sends the real SNI unchanged.
 func TestClosedConnPoisonsCache(t *testing.T) {
 	defer func(old *ttlCache) { ttls = old }(ttls)
 	ttls = newTTLCache()
@@ -131,7 +121,6 @@ func TestClosedConnPoisonsCache(t *testing.T) {
 	}
 }
 
-// c.first is a plain bool; concurrent first Writes race and both may build a decoy plan.
 func TestConcurrentFirstWrite(t *testing.T) {
 	ln, conn, _ := loopbackConn(t, &net.Dialer{})
 	go func() {

@@ -160,7 +160,7 @@ func TestVerdict(t *testing.T) {
 		}
 		(&decoyConn{Conn: conn, ctx: context.Background(), key: "k", used: 17}).verdict(raw, before, before)
 		e := ttls.m["k"]
-		// data resets the fails; a reset, a close or silence is the 2nd fail, which expires the entry early
+
 		early := e != nil && !e.until.After(e.at.Add(ttlRetry))
 		if server == "data" && (e == nil || e.fails != 0 || early) || server != "data" && !early {
 			t.Fatalf("server %s: entry %+v", server, e)
@@ -168,8 +168,6 @@ func TestVerdict(t *testing.T) {
 	}
 }
 
-// The decoy reached the server, the server answered it, and the client closed at once: the
-// watch must still see it, from the TCP_INFO Close read.
 func TestWatchSeesAReachBehindAQuickClose(t *testing.T) {
 	defer func(old *ttlCache) { ttls = old }(ttls)
 	ttls = newTTLCache()
@@ -202,8 +200,6 @@ func TestWatchSeesAReachBehindAQuickClose(t *testing.T) {
 	}
 }
 
-// What Close read last decides: the decoy is acked when the stream is acked up to its end,
-// whatever was written after it (the client's alert) and whether the peer reset since.
 func TestWatchJudgesByTheDecoyBytes(t *testing.T) {
 	defer func(old *ttlCache) { ttls = old }(ttls)
 	before := &unix.TCPInfo{Bytes_acked: 1, Bytes_received: 1}
@@ -238,7 +234,7 @@ func TestReadSpotsAnAnsweredDecoy(t *testing.T) {
 		b[tlsSessionIDAt+1] = sid
 		return b
 	}
-	// the real ClientHello has session ID 1, the decoy 2; 3 is a TLS 1.2 server's own ID
+
 	for _, c := range []struct {
 		answer byte
 		want   int
@@ -249,7 +245,7 @@ func TestReadSpotsAnAnsweredDecoy(t *testing.T) {
 		conn := &decoyConn{Conn: client, ctx: context.Background(), key: "k", used: 17}
 		sid := helloSessionID(hello(2))
 		conn.sid.Store(&sid)
-		// the answer is written on another goroutine than the one reading, as a proxy does
+
 		go func() { server.Write(hello(c.answer)); server.Close() }()
 		conn.Read(make([]byte, 100))
 		if got := ttls.m["k"].ttl(); got != c.want {

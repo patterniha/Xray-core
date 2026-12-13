@@ -205,16 +205,12 @@ func (c *UConn) ConnectionState() tls.ConnectionState {
 	return state
 }
 
-// EmbedDecoy serves dialMode "Decoy222.embed": when c, or a connection it wraps, carries a
-// decoy ClientHello, it goes into a private-use extension at the end of u's ClientHello.
 func EmbedDecoy(c net.Conn, u *utls.UConn) error {
 	for {
 		if d, ok := c.(interface{ EmbeddedDecoy() []byte }); ok {
 			if u.ClientHelloID == utls.HelloGolang {
 				return nil
 			}
-			// building writes the fingerprint's ALPN into the config, which
-			// WebsocketHandshakeContext reads before it builds
 			config := *utils.AccessField[*utls.Config](u, "config")
 			defer func(protos []string) { config.NextProtos = protos }(config.NextProtos)
 			if err := u.BuildHandshakeState(); err != nil {

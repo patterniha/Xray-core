@@ -16,7 +16,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// decoyVerdictWait: a server that sent nothing this long after the decoy counts as failed.
 var decoyVerdictWait = 3 * time.Second
 
 const (
@@ -24,20 +23,17 @@ const (
 	decoyPoll      = time.Millisecond
 	decoyAckWait   = 5 * time.Second
 	decoySettle    = 5 * time.Millisecond
-	// a lost SYN inflates the handshake's round trip to over a second: don't wait that long
+
 	decoySettleMost = 500 * time.Millisecond
-	// tried when no TTL of hopCoarse completes
+
 	hopLast = 30
-	// per-flow load balancing gives one server several path lengths (LTE: 14..17 while
-	// ICMP says 17): two flows per TTL in the fine round find the short path more often
+
 	hopFineTries = 2
-	// a round waits at most this long, and hopGrace at least for a lower TTL after the first
+
 	hopWait  = 2500 * time.Millisecond
 	hopGrace = 20 * time.Millisecond
 )
 
-// hopCoarse is the first round of the hop search: one SYN each. The second round probes
-// every TTL between the lowest that completed and the one before it.
 var hopCoarse = []int{4, 6, 12, 20, 24}
 
 var ipOptionNops = []byte{1, 1, 1, 1}
@@ -49,17 +45,16 @@ type decoyConn struct {
 	opt  *decoyOption
 	ipv6 bool
 	ctx  context.Context
-	// phase: 0 before the first write, 1 until the write after it, then 2
+
 	phase atomic.Int32
-	// the decoy's TTL (0: another drop), its last stream byte, its send time
+
 	used, end int
 	sent      time.Time
 	key       string
-	// sid is the decoy ClientHello's session ID while the server's answer is unchecked;
-	// atomic because a proxy may Read on another goroutine than it Writes
+
 	sid      atomic.Pointer[[]byte]
 	reported atomic.Bool
-	// closing is the TCP_INFO Close read last: a closed fd tells nothing
+
 	closing atomic.Pointer[unix.TCPInfo]
 }
 
@@ -77,15 +72,14 @@ func newDecoyConn(conn net.Conn, opt *decoyOption) (net.Conn, error) {
 		if fastOpen != 0 {
 			return nil, errors.New("Decoy222 can't be combined with tcpFastOpen")
 		}
-		// an MPTCP socket takes no IP_TTL, IP_OPTIONS or TCP_MD5SIG
+
 		if protocol == unix.IPPROTO_MPTCP {
 			return nil, errors.New("Decoy222 can't be combined with tcpMptcp")
 		}
 	}
 	c := &decoyConn{Conn: conn, opt: opt, ipv6: isIPv6(conn.RemoteAddr()), ctx: context.Background()}
 	if opt.mode == dropAuto {
-		// measured at the first write, once it is known to hold a ClientHello: a plain HTTP
-		// or split first write sends no decoy and needs no probes
+
 		c.key = ttlKey(conn.LocalAddr(), conn.RemoteAddr())
 	}
 	return c, nil
@@ -127,7 +121,7 @@ func (c *decoyConn) SyscallConn() (syscall.RawConn, error) {
 
 func (c *decoyConn) Close() error {
 	if sc, ok := c.Conn.(syscall.Conn); ok {
-		// a second Close reads nil: keep what the first read
+
 		if raw, err := sc.SyscallConn(); err == nil {
 			if info := tcpInfo(raw); info != nil {
 				c.closing.Store(info)
@@ -137,7 +131,6 @@ func (c *decoyConn) Close() error {
 	return c.Conn.Close()
 }
 
-// info reads TCP_INFO, and once the connection is closed (gone) what Close read last.
 func (c *decoyConn) info(raw syscall.RawConn) (info *unix.TCPInfo, gone bool) {
 	if info = tcpInfo(raw); info != nil {
 		return info, false
@@ -151,7 +144,7 @@ func (c *decoyConn) Write(p []byte) (int, error) {
 	}
 	if c.phase.Load() == 1 && !isChangeCipherSpec(p) {
 		c.phase.Store(2)
-		// the second ClientHello, after a HelloRetryRequest
+
 		if at := secondHelloAt(p); at >= 0 {
 			return c.spoof(p, at, false)
 		}
@@ -159,7 +152,6 @@ func (c *decoyConn) Write(p []byte) (int, error) {
 	return c.Conn.Write(p)
 }
 
-// unchanged sends p as it is, or with "strict" closes the connection.
 func (c *decoyConn) unchanged(p []byte, why string) (int, error) {
 	if c.opt.strict {
 		c.Conn.Close()
@@ -169,7 +161,6 @@ func (c *decoyConn) unchanged(p []byte, why string) (int, error) {
 	return c.Conn.Write(p)
 }
 
-// spoof sends p with a decoy for the ClientHello at p[skip:]. Only the first one is watched.
 func (c *decoyConn) spoof(p []byte, skip int, first bool) (int, error) {
 	plan, ok, err := buildDecoyPlan(p[skip:], c.opt)
 	if err != nil {
@@ -211,7 +202,7 @@ func (c *decoyConn) spoof(p []byte, skip int, first bool) (int, error) {
 	if first {
 		c.used, c.end, c.sent = drop.ttl, len(plan.pre)+len(plan.real), time.Now()
 		if c.opt.mode == dropAuto && drop.kind == dropTTL {
-			// set before the send: the answer can arrive before decoySend returns
+
 			if sid := helloSessionID(plan.decoy); sid != nil && !bytes.Equal(sid, helloSessionID(p)) {
 				c.sid.Store(&sid)
 			}
@@ -241,10 +232,6 @@ func (c *decoyConn) spoof(p []byte, skip int, first bool) (int, error) {
 	return len(p), nil
 }
 
-// Read checks the server's first answer: a TLS 1.3 ServerHello echoes the session ID of the
-// ClientHello it answers, so the decoy's ID means the decoy reached the server. The client
-// then aborts the handshake before watchDecoy can see the decoy acked. Another ID than the
-// real one proves nothing: a TLS 1.2 server picks its own.
 func (c *decoyConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
 	if n > 0 {
@@ -258,8 +245,6 @@ func (c *decoyConn) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// reportReached tells the TTL cache, once per connection, that the decoy sent with kind got
-// to the server: a TTL is lowered, IP options are not used on this path again.
 func (c *decoyConn) reportReached(kind dropMode) {
 	if !c.reported.CompareAndSwap(false, true) {
 		return
@@ -308,8 +293,6 @@ func classify(before, after *unix.TCPInfo) outcome {
 	return outcomeDropped
 }
 
-// watchDecoy waits until the stream is acked up to c.end; no retransmit by then means the
-// server acked the decoy itself. Later bytes (a client's alert) may still be unacked.
 func (c *decoyConn) watchDecoy(raw syscall.RawConn, before *unix.TCPInfo, drop decoyDrop, n int) {
 	if before == nil {
 		return
@@ -346,10 +329,6 @@ func (c *decoyConn) watchDecoy(raw syscall.RawConn, before *unix.TCPInfo, drop d
 	}
 }
 
-// verdict tells the TTL cache whether the connection lived after the decoy, starting from
-// info, the last TCP_INFO seen: server data means the TTL worked; a reset, a close or
-// decoyVerdictWait without any data means it failed (a middlebox may drop and not reset).
-// Freedom splices the raw fd past decoyConn.Read, so only TCP_INFO can tell.
 func (c *decoyConn) verdict(raw syscall.RawConn, before, info *unix.TCPInfo) {
 	wait := decoyPoll
 	deadline := time.Now().Add(decoyVerdictWait)
@@ -361,16 +340,16 @@ func (c *decoyConn) verdict(raw syscall.RawConn, before, info *unix.TCPInfo) {
 			got = info.Bytes_received - before.Bytes_received
 		}
 		switch {
-		// a FIN counts as one byte received, unless we closed first
+
 		case got > 1 || got == 1 && (!closed || gone && info.State == unix.BPF_TCP_ESTABLISHED):
 			ttls.worked(c.key)
 			return
 		case closed, !time.Now().Before(deadline):
 			if c.reported.Load() {
-				// the decoy reached the server: the margin already took it
+
 				return
 			}
-			// our own close says nothing, unless the ClientHello stayed unacked for a second
+
 			if gone && got == 0 && info != nil && info.State == unix.BPF_TCP_ESTABLISHED &&
 				(info.Bytes_acked-before.Bytes_acked >= uint64(c.end) || time.Since(c.sent) < time.Second) {
 				return
@@ -380,16 +359,14 @@ func (c *decoyConn) verdict(raw syscall.RawConn, before, info *unix.TCPInfo) {
 			return
 		}
 		time.Sleep(wait)
-		// short steps: an fd closed right after the server data reads as a failure
+
 		wait = min(2*wait, 5*time.Millisecond)
 		info, gone = c.info(raw)
 	}
 }
 
-// hopSocketHook sees every probe socket before its connect; tests only.
 var hopSocketHook func(fd int)
 
-// probeFD gives a probe socket to the dialer controllers (Android: VPN protect).
 type probeFD int
 
 func (p probeFD) Control(f func(fd uintptr)) error { f(uintptr(p)); return nil }
@@ -402,11 +379,6 @@ func (p probeFD) Write(func(fd uintptr) bool) error {
 	return errors.New("Decoy222: a hop probe is not written")
 }
 
-// measureHop returns the server hop: the lowest TTL whose SYN to remote completes, 0 when
-// none does, -1 when the real socket is closed already. A server nearer than ttlNearest
-// reads as ttlNearest-1: no TTL is used there. Two rounds, about a dozen SYNs: hopCoarse,
-// then the TTLs between. The probes copy the mark, the device and the local IP of the real
-// socket, so they take its route, and never send data.
 func measureHop(ctx context.Context, raw syscall.RawConn, remote *net.TCPAddr, ipv6 bool, controllers []Controller) int {
 	var mark int
 	var dev string
@@ -442,18 +414,17 @@ func measureHop(ctx context.Context, raw syscall.RawConn, remote *net.TCPAddr, i
 		network = "tcp6"
 	}
 	level, opt := ttlSockopt(ipv6)
-	// a probe that completes does so one round trip after it left: the real connection's
-	// handshake just measured that
+
 	wait := hopWait
 	if info != nil && info.Rtt > 0 {
 		wait = min(hopWait, 2*time.Duration(info.Rtt)*time.Microsecond+100*time.Millisecond)
 	}
-	// round sends one SYN per entry of ttls and returns the lowest TTL that completed
+
 	round := func(ttls []int) int {
 		fds := make([]int, 0, len(ttls))
 		defer func() {
 			for _, fd := range fds {
-				// linger 0: a reset, so no probe stays half open at the server or in TIME_WAIT
+
 				_ = unix.SetsockoptLinger(fd, unix.SOL_SOCKET, unix.SO_LINGER, &unix.Linger{Onoff: 1})
 				unix.Close(fd)
 			}
@@ -469,10 +440,10 @@ func measureHop(ctx context.Context, raw syscall.RawConn, remote *net.TCPAddr, i
 					return 0
 				}
 			}
-			// a controller may have marked it already
+
 			if got, _ := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_MARK); got != mark {
 				if err = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_MARK, mark); err != nil {
-					// an unmarked probe could take another route
+
 					errors.LogWarning(ctx, "Decoy222: can't copy the socket mark ", mark, " to the hop probes (", err, "), the hop can't be measured: set a fixed ttl")
 				}
 			}
@@ -509,7 +480,7 @@ func measureHop(ctx context.Context, raw syscall.RawConn, remote *net.TCPAddr, i
 			below = ttl
 		}
 	}
-	// the TTLs between; below ttlNearest only "nearer" matters, so one of them is enough
+
 	var fine []int
 	for ttl := max(below+1, ttlNearest-1); ttl < hop; ttl++ {
 		for range hopFineTries {
@@ -522,9 +493,6 @@ func measureHop(ctx context.Context, raw syscall.RawConn, remote *net.TCPAddr, i
 	return hop
 }
 
-// pollHop returns the lowest TTL (fds[i] has ttls[i]) whose connect completed within wait, 0
-// when none did. All SYNs left together, so after the first completes a lower one is given
-// only a short grace.
 func pollHop(fds, ttls []int, wait time.Duration) int {
 	polls := make([]unix.PollFd, len(fds))
 	for i, fd := range fds {
@@ -642,7 +610,7 @@ func withDrop(raw syscall.RawConn, addr *net.TCPAddr, drop decoyDrop, ipv6 bool,
 	if ctlErr != nil {
 		return errors.New("Decoy222: failed to set up ", drop).Base(ctlErr)
 	}
-	// restore at once: a retransmit must carry the swapped-in real bytes with the normal TTL
+
 	sendErr := send()
 	var rerr error
 	if err := raw.Control(func(fd uintptr) { rerr = drop.restore(int(fd), ip, ipv6, st) }); err != nil {
@@ -666,9 +634,7 @@ func decoySend(raw syscall.RawConn, addr *net.TCPAddr, real, decoy []byte, drop 
 		return err
 	}
 	defer buf.close()
-	// the decoy may still wait in a queue after the socket's memory is released (a virtual
-	// link, a shaper). The handshake crossed the same queues: its round trip plus the
-	// kernel's variation estimate covers them (the round trip alone lost 2 of 3 under load).
+
 	settle := decoySettle
 	if info := tcpInfo(raw); info != nil {
 		settle = min(max(settle, time.Duration(info.Rtt+info.Rttvar)*time.Microsecond), decoySettleMost)
@@ -678,7 +644,7 @@ func decoySend(raw syscall.RawConn, addr *net.TCPAddr, real, decoy []byte, drop 
 			return err
 		}
 		if !waitSent(raw, settle) {
-			// still queued: overwritten now, the real bytes would leave with the decoy's TTL
+
 			return errors.New("Decoy222: the decoy was not sent within ", decoyQueueWait, ", connection closed")
 		}
 		copy(buf.mem, real)
@@ -686,8 +652,6 @@ func decoySend(raw syscall.RawConn, addr *net.TCPAddr, real, decoy []byte, drop 
 	})
 }
 
-// decoyBuffer holds the decoy in pages the queued skb keeps referencing: a memfd sent with
-// sendfile, or, where memfd_create fails, shared anonymous memory spliced through a pipe.
 type decoyBuffer struct {
 	mem   []byte
 	memfd int
@@ -809,9 +773,6 @@ func spliceDecoy(raw syscall.RawConn, pipe [2]int, mem []byte) error {
 	return nil
 }
 
-// waitSent returns once TCP sent everything queued and the driver freed every sent copy
-// (SK_MEMINFO_WMEM_ALLOC back to 0). Virtual devices such as veth free it before the peer
-// reads the pages, so settle follows. False: still queued after decoyQueueWait.
 func waitSent(raw syscall.RawConn, settle time.Duration) bool {
 	sent := waitUnsent(raw)
 	deadline := time.Now().Add(decoyQueueWait)
@@ -838,7 +799,6 @@ func wmemAlloc(raw syscall.RawConn) int {
 	return v
 }
 
-// waitUnsent returns once TCP has sent everything written. False: not within decoyQueueWait.
 func waitUnsent(raw syscall.RawConn) bool {
 	deadline := time.Now().Add(decoyQueueWait)
 	for time.Now().Before(deadline) {

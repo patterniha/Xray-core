@@ -185,7 +185,7 @@ func TestDecoyHelloIsFreshPerConnection(t *testing.T) {
 			differ++
 		}
 	}
-	// random 32, session ID 32, X25519 key 32: about 96 bytes, never the framing
+
 	if differ < 70 || differ > 96 {
 		t.Fatalf("%d bytes differ between two decoys, want the 96 random ones", differ)
 	}
@@ -238,7 +238,7 @@ func TestParse(t *testing.T) {
 		{"auto.ChatGPT.COM", decoyOption{method: decoyHello, decoy: "chatgpt.com"}},
 		{"embed.auto.chatgpt.com", decoyOption{method: decoyEmbed, decoy: "chatgpt.com"}},
 		{"strict.embed.3.chatgpt.com", decoyOption{method: decoyEmbed, mode: dropTTL, ttl: 3, strict: true, decoy: "chatgpt.com"}},
-		// a name that starts like a method or a drop is still a name, after the drop
+
 		{"auto.hostname.md5.example.com", decoyOption{method: decoyHello, decoy: "hostname.md5.example.com"}},
 	} {
 		got, ok := Parse(c.spec)
@@ -259,8 +259,6 @@ func TestParse(t *testing.T) {
 	}
 }
 
-// With nothing after the ClientHello, record keeps its last byte out of the decoy: sent
-// after it, that byte lets the kernel resend the lost decoy at once.
 func TestRecordPlanLeavesATail(t *testing.T) {
 	h := hello(t, "blocked-site.example.org")
 	plan, ok, err := buildDecoyPlan(h, &decoyOption{method: decoyRecord, decoy: "ok.example.com"})

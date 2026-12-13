@@ -236,19 +236,19 @@ func TestNeighbourGuess(t *testing.T) {
 	if got := c.decoyTTL(second, fakeHop(12, &calls)); got != 17 || calls.Load() != 1 {
 		t.Fatalf("a neighbour in the /24 starts from the measured hop without probing: TTL %d, measured %d times", got, calls.Load())
 	}
-	// other networks measure for themselves
+
 	for _, key := range []string{"10.0.0.2>1.2.4.9:443", "192.168.1.5>1.2.3.9:443"} {
 		n := calls.Load()
 		if c.decoyTTL(key, fakeHop(19, &calls)); calls.Load() != n+1 {
 			t.Fatalf("%s must be measured", key)
 		}
 	}
-	// a wrong guess stays with its server: a reach lowers only its TTL
+
 	c.reached(second, 17)
 	if a, b := c.m[first].ttl(), c.m[second].ttl(); a != 17 || b != 16 {
 		t.Fatalf("after a reach on the guessed server: first %d, second %d", a, b)
 	}
-	// two failures make the guessed server measure for itself, at once
+
 	n := calls.Load()
 	c.failed(second, 16)
 	c.failed(second, 16)

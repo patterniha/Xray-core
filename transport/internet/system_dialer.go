@@ -22,7 +22,6 @@ var (
 	effectiveSystemDialer SystemDialer = &DefaultSystemDialer{}
 )
 
-// decoyUDPWarning: said once, a freedom outbound dials UDP all the time.
 var decoyUDPWarning sync.Once
 
 type SystemDialer interface {
@@ -71,7 +70,6 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
 		return conn, err
 	}
 
-	// Decoy222: a decoy ClientHello ahead of the first write, see package decoy.
 	if dialOpts != nil && dialOpts.fakeSni != nil && dest.Network != net.Network_TCP {
 		decoyUDPWarning.Do(func() {
 			errors.LogWarning(ctx, `dialMode "Decoy222" acts on TCP only: UDP and QUIC connections (h3, Hysteria) are sent as they are`)

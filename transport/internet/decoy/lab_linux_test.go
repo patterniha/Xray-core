@@ -25,8 +25,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Path: client, middlebox, r2, r3, server. The middlebox lets a flow through for good once
-// it shows the allowed name and resets one that shows the blocked name. Root only.
 const (
 	labBlocked = "blocked-site.example.org"
 	labAllowed = "allowed.example.com"
@@ -264,7 +262,7 @@ func TestDecoyLab(t *testing.T) {
 		if want := fmt.Sprint("vmsplice ", sc.noMemfd == "1"); !strings.Contains(b, want) {
 			t.Fatalf("%s: want %q in\n%s", name, want, b)
 		}
-		// auto: the server is 4 hops away, the middlebox 1, so the decoy goes with TTL 2
+
 		if !strings.Contains(sc.mode, "drop") {
 			if !strings.Contains(b, "server hop 4 ") || !strings.Contains(b, "sent with TTL 2") {
 				t.Fatalf("%s: want the measured hop 4 and TTL 2 in\n%s", name, b)
@@ -342,7 +340,7 @@ func labClient(t *testing.T, dialMode string) {
 	if os.Getenv("XRAY_DECOY_LAB_NOMEMFD") == "1" {
 		decoyMemfdCreate = func(string, int) (int, error) { return -1, unix.EPERM }
 	}
-	// the engine's options, as the scenarios of TestDecoyLab write them
+
 	var mode struct {
 		Method, Drop, TTL int
 		SNI               string

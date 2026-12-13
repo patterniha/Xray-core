@@ -13,9 +13,6 @@ import (
 	"github.com/xtls/xray-core/transport/internet/decoy"
 )
 
-// embedConn serves "Decoy222.embed": the TLS layer puts EmbeddedDecoy in an extension of
-// its ClientHello, and the first write sends the bytes before it with a low TTL, as two TLS
-// records cut inside the server name.
 type embedConn struct {
 	net.Conn
 	decoy  []byte
