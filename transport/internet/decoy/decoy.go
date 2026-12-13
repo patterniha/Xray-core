@@ -130,6 +130,16 @@ func (o *Option) EmbedTTL() int {
 
 func (o *Option) EmbedHello() ([]byte, error) { return freshHello(o.decoy) }
 
+// SplitName returns a ClientHello record as two TLS records cut in the middle of its
+// server name, nil when it has none: a filter that reads each packet finds no whole name.
+func SplitName(hello []byte) []byte {
+	start, end, ok := sniSpan(hello)
+	if !ok {
+		return nil
+	}
+	return tlsRecordSplit(hello, (start+end)/2)
+}
+
 // ValidName: crypto/tls sends no SNI for an IP address and trims a trailing dot.
 func ValidName(name string) bool {
 	if name == "" || len(name) > 253 || gonet.ParseIP(name) != nil {

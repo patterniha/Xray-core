@@ -14,7 +14,8 @@ import (
 )
 
 // embedConn serves "Decoy222.embed": the TLS layer puts EmbeddedDecoy in an extension of
-// its ClientHello, and the first write sends the bytes before it with a low TTL.
+// its ClientHello, and the first write sends the bytes before it with a low TTL, as two TLS
+// records cut inside the server name.
 type embedConn struct {
 	net.Conn
 	decoy  []byte
@@ -60,6 +61,10 @@ func (c *embedConn) Write(p []byte) (int, error) {
 		return c.Conn.Write(p)
 	}
 	c.done = true
+	whole := len(p)
+	if split := decoy.SplitName(p); split != nil {
+		p = split
+	}
 	at := bytes.Index(p, c.decoy)
 	if at <= 0 {
 		return c.unchanged(p, "the first write carries no decoy (needs TLS or REALITY with a uTLS fingerprint, whole in one write)")
@@ -75,14 +80,16 @@ func (c *embedConn) Write(p []byte) (int, error) {
 	if err != nil {
 		return c.unchanged(p, "can't set the TTL: "+err.Error())
 	}
-	n, err := c.Conn.Write(p[:at])
+	_, err = c.Conn.Write(p[:at])
 	time.Sleep(time.Millisecond)
 	if rerr := setSocketTTL(raw, c.ipv6, def); rerr != nil {
-		return n, rerr
+		return 0, rerr
 	}
 	if err != nil {
-		return n, err
+		return 0, err
 	}
-	m, err := c.Conn.Write(p[at:])
-	return n + m, err
+	if _, err := c.Conn.Write(p[at:]); err != nil {
+		return 0, err
+	}
+	return whole, nil
 }

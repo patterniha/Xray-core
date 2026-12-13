@@ -3,11 +3,16 @@
 package internet_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	gotls "crypto/tls"
+	"fmt"
+	"io"
 	"net"
 	"os"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -52,7 +57,7 @@ func embedHandshake(t *testing.T, addr, name, spec string, fp *utls.ClientHelloI
 	return log
 }
 
-func checkEmbedWrites(t *testing.T, log *writeLog, name string) {
+func checkEmbedWrites(t *testing.T, log *writeLog, name, real string) {
 	t.Helper()
 	if len(log.writes) < 2 {
 		t.Fatal("want the ClientHello in two writes, got ", len(log.writes))
@@ -60,6 +65,9 @@ func checkEmbedWrites(t *testing.T, log *writeLog, name string) {
 	first, second := log.writes[0], log.writes[1]
 	if bytes.Contains(first, []byte(name)) {
 		t.Error("the decoy name is in the low TTL part")
+	}
+	if real != "" && bytes.Contains(first, []byte(real)) {
+		t.Error("the real name is whole in the low TTL part")
 	}
 	if len(second) < 6 || second[0] != 0x16 || second[5] != 0x01 || !bytes.Contains(second, []byte(name)) {
 		t.Errorf("the second write does not start with a ClientHello for %s: % x", name, second[:min(len(second), 16)])
@@ -102,7 +110,7 @@ func TestEmbedDecoyHandshake(t *testing.T) {
 		if got := <-seen; got != "real.example h2" {
 			t.Fatalf("%s: server saw %q", fp, got)
 		}
-		checkEmbedWrites(t, log, "decoy.example")
+		checkEmbedWrites(t, log, "decoy.example", "real.example")
 	}
 
 	opt, _ := decoy.Parse("embed.auto.decoy.example")
@@ -127,10 +135,52 @@ func TestEmbedDecoyHandshake(t *testing.T) {
 func TestEmbedDecoyLive(t *testing.T) {
 	addr := os.Getenv("XRAY_EMBED_LIVE")
 	if addr == "" {
-		t.Skip("set XRAY_EMBED_LIVE=ip:443,servername")
+		t.Skip("set XRAY_EMBED_LIVE=ip:443,servername and, for a transfer, XRAY_EMBED_MB and XRAY_EMBED_DIR=up|down")
 	}
-	hostport, name, _ := bytes.Cut([]byte(addr), []byte(","))
-	log := embedHandshake(t, string(hostport), string(name), "embed.auto.chatgpt.com", tls.GetFingerprint("chrome"), false)
-	checkEmbedWrites(t, log, "chatgpt.com")
-	t.Logf("handshake done, real name at byte %d of the ClientHello", bytes.Index(log.writes[0], name))
+	hostport, name, _ := strings.Cut(addr, ",")
+	opt, _ := decoy.Parse("embed.auto.chatgpt.com")
+	raw, err := net.DialTimeout("tcp", hostport, 8*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	log := &writeLog{TCPConn: raw.(*net.TCPConn)}
+	conn, err := internet.NewEmbedConn(log, opt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := tls.UClient(conn, &gotls.Config{ServerName: name, NextProtos: []string{"http/1.1"}}, tls.GetFingerprint("chrome")).(*tls.UConn)
+	_ = u.SetDeadline(time.Now().Add(60 * time.Second))
+	start := time.Now()
+	if err := u.WebsocketHandshakeContext(context.Background()); err != nil {
+		t.Fatal("handshake: ", err)
+	}
+	checkEmbedWrites(t, &writeLog{writes: log.writes[:2]}, "chatgpt.com", name)
+	t.Logf("handshake done in %d ms, real name cut at byte %d of the ClientHello", time.Since(start).Milliseconds(), bytes.Index(log.writes[0], []byte(name[:len(name)/2])))
+	mb, _ := strconv.ParseFloat(os.Getenv("XRAY_EMBED_MB"), 64)
+	if mb == 0 {
+		return
+	}
+	n := int(mb * 1e6)
+	start = time.Now()
+	if os.Getenv("XRAY_EMBED_DIR") == "up" {
+		fmt.Fprintf(u, "POST /__up HTTP/1.1\r\nHost: %s\r\nContent-Type: application/octet-stream\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", name, n)
+		if _, err := u.Write(make([]byte, n)); err != nil {
+			t.Fatalf("upload failed after %.1f s: %v", time.Since(start).Seconds(), err)
+		}
+		status, err := bufio.NewReader(u).ReadString('\n')
+		if err != nil {
+			t.Fatalf("no answer after %.1f s: %v", time.Since(start).Seconds(), err)
+		}
+		d := time.Since(start).Seconds()
+		t.Logf("upload %.1f MB in %.1f s = %.2f MB/s, answer %q", mb, d, mb/d, strings.TrimSpace(status))
+		return
+	}
+	fmt.Fprintf(u, "GET /__down?bytes=%d HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", n, name)
+	got, err := io.Copy(io.Discard, u)
+	d := time.Since(start).Seconds()
+	t.Logf("download %.2f MB of %.1f in %.1f s = %.2f MB/s (read ended: %v)", float64(got)/1e6, mb, d, float64(got)/1e6/d, err)
+	if got < int64(n) {
+		t.Fatal("download incomplete")
+	}
 }
