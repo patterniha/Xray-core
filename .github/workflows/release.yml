@@ -62,3 +62,44 @@ jobs:
         with:
           name: Xray-${{ matrix.goos }}-${{ matrix.goarch }}
           path: ./build_assets/*
+
+  windows-probe:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout codebase
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          check-latest: true
+
+      - name: Build probe
+        run: go build -o winprobe.exe ./transport/internet/decoy/winprobe
+
+      - name: Start capture
+        continue-on-error: true
+        run: |
+          pktmon filter add probe -p 80
+          pktmon start --capture --comp nics --pkt-size 0 --file-name cap.etl
+
+      - name: Run probe
+        run: .\winprobe.exe
+
+      - name: Stop capture
+        continue-on-error: true
+        run: |
+          pktmon stop
+          pktmon etl2pcap cap.etl --out cap.pcapng
+          pktmon etl2txt cap.etl --out cap.txt
+          Get-Content cap.txt -TotalCount 400
+
+      - name: Upload capture
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-probe-capture
+          path: |
+            cap.pcapng
+            cap.txt
