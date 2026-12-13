@@ -1,0 +1,64 @@
+name: Build and Release
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+          - goos: linux
+            goarch: arm64
+          - goos: android
+            goarch: arm64
+          - goos: windows
+            goarch: amd64
+      fail-fast: false
+
+    runs-on: ubuntu-latest
+    env:
+      GOOS: ${{ matrix.goos }}
+      GOARCH: ${{ matrix.goarch }}
+      CGO_ENABLED: 0
+    steps:
+      - name: Checkout codebase
+        uses: actions/checkout@v7
+
+      - name: Set up NDK
+        if: matrix.goos == 'android'
+        run: |
+          wget -qO android-ndk.zip https://dl.google.com/android/repository/android-ndk-r28b-linux.zip
+          unzip -q android-ndk.zip
+          rm android-ndk.zip
+          echo CC="$(realpath android-ndk-*/toolchains/llvm/prebuilt/linux-x86_64/bin)/aarch64-linux-android24-clang" >> $GITHUB_ENV
+          echo CGO_ENABLED=1 >> $GITHUB_ENV
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          check-latest: true
+
+      - name: Build Xray
+        run: |
+          mkdir -p build_assets
+          COMMID=$(git describe --always --dirty)
+          LDFLAGS="-X github.com/xtls/xray-core/core.build=${COMMID} -s -w -buildid="
+          OUT=build_assets/xray
+          if [[ ${GOOS} == 'windows' ]]; then
+            OUT=build_assets/xray.exe
+            export GOAMD64=v2
+          elif [[ ${GOOS} == 'android' ]]; then
+            LDFLAGS="${LDFLAGS} -checklinkname=0 -extldflags=-Wl,--pack-dyn-relocs=android"
+          fi
+          go build -o ${OUT} -trimpath -buildvcs=false -gcflags="all=-l=4" -ldflags="${LDFLAGS}" -v ./main
+          cp LICENSE build_assets/
+
+      - name: Upload files to Artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: Xray-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: ./build_assets/*
