@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/dns/types"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
-	"github.com/xtls/xray-core/features/dns"
 )
 
 const raceTestDomain = "race.example.com"
@@ -22,9 +22,6 @@ type raceTestDNS struct {
 	ips []net.IP
 }
 
-func (*raceTestDNS) Type() interface{} { return dns.ClientType() }
-func (*raceTestDNS) Start() error      { return nil }
-func (*raceTestDNS) Close() error      { return nil }
 func (d *raceTestDNS) LookupIP(domain string, _ dns.IPOption) ([]net.IP, uint32, error) {
 	if domain != raceTestDomain {
 		return nil, 0, dns.ErrEmptyResponse
