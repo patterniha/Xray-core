@@ -96,8 +96,6 @@ func netOf(key string) string {
 	return local + ">" + ip.Mask(net.CIDRMask(bits, size)).String()
 }
 
-var ttls = newTTLCache()
-
 func newTTLCache() *ttlCache {
 	return &ttlCache{nets: map[string]netHop{}, m: map[string]*ttlEntry{}, now: time.Now, wait: ttlWait}
 }

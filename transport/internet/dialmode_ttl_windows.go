@@ -68,12 +68,10 @@ type tcpInfoV0 struct {
 	SynRetrans        uint8
 }
 
-// waitSent gives the write's data 1 ms to leave the socket, then reports whether the stack
-// has transmitted the first sent bytes of the connection (BytesOut minus retransmitted
-// bytes, from SIO_TCP_INFO). Where SIO_TCP_INFO fails (before Windows 10 1703) it reports
-// true.
-func waitSent(raw syscall.RawConn, sent uint64) bool {
-	time.Sleep(time.Millisecond)
+// getTCPInfo reads the connection's TCP_INFO_v0 (SIO_TCP_INFO). It returns nil where the
+// stack doesn't support it (before Windows 10 1703), and an error only when the conn itself
+// is unusable (e.g. closed).
+func getTCPInfo(raw syscall.RawConn) (*tcpInfoV0, error) {
 	var info tcpInfoV0
 	var err error
 	if cerr := raw.Control(func(fd uintptr) {
@@ -83,7 +81,23 @@ func waitSent(raw syscall.RawConn, sent uint64) bool {
 			(*byte)(unsafe.Pointer(&version)), uint32(unsafe.Sizeof(version)),
 			(*byte)(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info)),
 			&returned, nil, 0)
-	}); cerr != nil || err != nil {
+	}); cerr != nil {
+		return nil, cerr
+	}
+	if err != nil {
+		return nil, nil
+	}
+	return &info, nil
+}
+
+// waitSent gives the write's data 1 ms to leave the socket, then reports whether the stack
+// has transmitted the first sent bytes of the connection (BytesOut minus retransmitted
+// bytes, from SIO_TCP_INFO). Where SIO_TCP_INFO fails (before Windows 10 1703) it reports
+// true.
+func waitSent(raw syscall.RawConn, sent uint64) bool {
+	time.Sleep(time.Millisecond)
+	info, err := getTCPInfo(raw)
+	if err != nil || info == nil {
 		return true // can't tell
 	}
 	return info.BytesOut >= sent+uint64(info.BytesRetrans)

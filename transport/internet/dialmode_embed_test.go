@@ -113,33 +113,18 @@ func TestEmbedDecoyHandshake(t *testing.T) {
 		checkEmbedWrites(t, log, "decoy.example", "real.example")
 	}
 
-	opt, _ := decoy.Parse("embed.auto.decoy.example")
-	raw, err := net.Dial("tcp", ln.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer raw.Close()
-	conn, err := internet.NewEmbedConn(raw, opt)
-	if err != nil {
-		t.Fatal(err)
-	}
-	u := tls.UClient(conn, &gotls.Config{ServerName: "real.example", InsecureSkipVerify: true, NextProtos: []string{"http/1.1"}}, tls.GetFingerprint("chrome")).(*tls.UConn)
-	if err := u.WebsocketHandshakeContext(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if got := <-seen; got != "real.example http/1.1" {
-		t.Fatalf("websocket handshake: server saw %q", got)
+	for _, spec := range []string{"embed.auto.decoy.example"} {
+		websocketCase(t, ln.Addr().String(), spec)
+		if got := <-seen; got != "real.example http/1.1" {
+			t.Fatalf("%s websocket handshake: server saw %q", spec, got)
+		}
 	}
 }
 
-func TestEmbedDecoyLive(t *testing.T) {
-	addr := os.Getenv("XRAY_EMBED_LIVE")
-	if addr == "" {
-		t.Skip("set XRAY_EMBED_LIVE=ip:443,servername and, for a transfer, XRAY_EMBED_MB and XRAY_EMBED_DIR=up|down")
-	}
-	hostport, name, _ := strings.Cut(addr, ",")
-	opt, _ := decoy.Parse("embed.auto.chatgpt.com")
-	raw, err := net.DialTimeout("tcp", hostport, 8*time.Second)
+func websocketCase(t *testing.T, addr, spec string) {
+	t.Helper()
+	opt, _ := decoy.Parse(spec)
+	raw, err := net.Dial("tcp", addr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,14 +134,114 @@ func TestEmbedDecoyLive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	u := tls.UClient(conn, &gotls.Config{ServerName: name, NextProtos: []string{"http/1.1"}}, tls.GetFingerprint("chrome")).(*tls.UConn)
-	_ = u.SetDeadline(time.Now().Add(60 * time.Second))
-	start := time.Now()
+	u := tls.UClient(conn, &gotls.Config{ServerName: "real.example", InsecureSkipVerify: true, NextProtos: []string{"http/1.1"}}, tls.GetFingerprint("chrome")).(*tls.UConn)
 	if err := u.WebsocketHandshakeContext(context.Background()); err != nil {
-		t.Fatal("handshake: ", err)
+		t.Fatal(spec, ": ", err)
 	}
-	checkEmbedWrites(t, &writeLog{writes: log.writes[:2]}, "chatgpt.com", name)
-	t.Logf("handshake done in %d ms, real name cut at byte %d of the ClientHello", time.Since(start).Milliseconds(), bytes.Index(log.writes[0], []byte(name[:len(name)/2])))
+}
+
+type cutConn struct {
+	net.Conn
+	done bool
+}
+
+func (c *cutConn) Write(p []byte) (int, error) {
+	if c.done {
+		return c.Conn.Write(p)
+	}
+	c.done = true
+	if split := decoy.SplitName(p); split != nil {
+		if _, err := c.Conn.Write(split); err != nil {
+			return 0, err
+		}
+		return len(p), nil
+	}
+	return c.Conn.Write(p)
+}
+
+func TestEmbedDecoyLive(t *testing.T) {
+	addr := os.Getenv("XRAY_EMBED_LIVE")
+	if addr == "" {
+		t.Skip("set XRAY_EMBED_LIVE=ip:443,servername, XRAY_EMBED_SPEC for another method and, for a transfer, XRAY_EMBED_MB and XRAY_EMBED_DIR=up|down")
+	}
+	hostport, name, _ := strings.Cut(addr, ",")
+	spec := os.Getenv("XRAY_EMBED_SPEC")
+	if spec == "" {
+		spec = "embed.auto.chatgpt.com"
+	}
+	opt, ok := decoy.Parse(spec)
+	if !ok && spec != "plain" && spec != "cut" {
+		t.Fatal("parse ", spec)
+	}
+	fp := os.Getenv("XRAY_EMBED_FP")
+	if fp == "" {
+		fp = "chrome"
+	}
+	dialer := net.Dialer{Timeout: 8 * time.Second}
+	if port, _ := strconv.Atoi(os.Getenv("XRAY_EMBED_LPORT")); port > 0 {
+		dialer.LocalAddr = &net.TCPAddr{Port: port}
+	}
+	raw, err := dialer.Dial("tcp4", hostport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	wait := 15 * time.Second
+	if v, _ := strconv.Atoi(os.Getenv("XRAY_EMBED_WAIT")); v > 0 {
+		wait = time.Duration(v) * time.Second
+	}
+	log := &writeLog{TCPConn: raw.(*net.TCPConn)}
+	var conn net.Conn = log
+	switch spec {
+	case "plain":
+	case "cut":
+		conn = &cutConn{Conn: log}
+	default:
+		if conn, err = internet.NewEmbedConn(log, opt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	u := tls.UClient(conn, &gotls.Config{ServerName: name, NextProtos: []string{"http/1.1"}}, tls.GetFingerprint(fp)).(*tls.UConn)
+	_ = u.SetDeadline(time.Now().Add(wait))
+	start := time.Now()
+	herr := u.WebsocketHandshakeContext(context.Background())
+	half := []byte(name[:len(name)/2])
+	for i, w := range log.writes[:min(len(log.writes), 2)] {
+		t.Logf("%s %s: write %d is %d bytes, whole real name at %d, its first half at %d", spec, fp, i+1, len(w), bytes.Index(w, []byte(name)), bytes.Index(w, half))
+	}
+	if herr != nil {
+		t.Fatalf("handshake failed after %d ms: %v", time.Since(start).Milliseconds(), herr)
+	}
+	t.Logf("handshake done in %d ms", time.Since(start).Milliseconds())
+	if reqs, _ := strconv.Atoi(os.Getenv("XRAY_EMBED_REQS")); reqs > 0 {
+		r := bufio.NewReader(u)
+		for i := 1; i <= reqs; i++ {
+			_ = u.SetDeadline(time.Now().Add(10 * time.Second))
+			fmt.Fprintf(u, "GET /cdn-cgi/trace HTTP/1.1\r\nHost: %s\r\n\r\n", name)
+			status, err := r.ReadString('\n')
+			size := 0
+			for err == nil {
+				var line string
+				if line, err = r.ReadString('\n'); len(line) <= 2 {
+					break
+				}
+				if v, ok := strings.CutPrefix(strings.ToLower(line), "content-length:"); ok {
+					size, _ = strconv.Atoi(strings.TrimSpace(v))
+				}
+			}
+			if err == nil {
+				_, err = io.CopyN(io.Discard, r, int64(size))
+			}
+			if err != nil {
+				t.Fatalf("cut at request %d of %d after %.1f s: %v", i, reqs, time.Since(start).Seconds(), err)
+			}
+			if i == 1 || i == reqs {
+				t.Logf("request %d: %q, %d byte body", i, strings.TrimSpace(status), size)
+			}
+		}
+		t.Logf("%d of %d requests answered on one connection", reqs, reqs)
+	}
+	_ = u.SetDeadline(time.Now().Add(60 * time.Second))
 	mb, _ := strconv.ParseFloat(os.Getenv("XRAY_EMBED_MB"), 64)
 	if mb == 0 {
 		return

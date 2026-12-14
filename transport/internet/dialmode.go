@@ -21,6 +21,13 @@ const dialModeSeparator = ";"
 // urgent (TCP out-of-band) data, using the i-th listed byte for the i-th write, then stop
 // (later writes pass through untouched). Each byte is 0..255: "oob.0" appends 0x00 to the
 // first write only; "oob.0,32,65" appends 0x00, 0x20, 0x41 to the first three writes.
+// Each urgent write after the first waits until the peer has acknowledged everything sent
+// so far (where the OS reports it: Windows 10 1703+, Linux, Android and macOS), so it
+// reaches the peer about a round trip after the previous urgent byte, never before it: the
+// peer keeps one urgent mark, and a newer one that arrives before its program has read up
+// to the older byte leaves that byte in the stream. The fragment pieces of a ClientHello,
+// for example, then go out about a round trip apart. The acknowledgment is checked every
+// 30 ms; when it hasn't come after 5 s, the write fails.
 //
 // The "ttl" options send each of the first writes with its own IP TTL (the hop limit, for
 // IPv6), using the i-th listed value (1..255) for the i-th write. The TTL goes back to the
@@ -36,6 +43,12 @@ const dialModeSeparator = ";"
 // connection's remote IP is IPv4; "oob6"/"ttl6" only when it is IPv6. "oob" can't be
 // combined with "oob4"/"oob6", nor "ttl" with "ttl4"/"ttl6", e.g. "oob4.0,0;oob6.5,_,8"
 // sends oob.0,0 on IPv4 and oob.5,_,8 on IPv6.
+//
+// "Decoy222.[strict.][<method>.]<drop>.<name>" sends, before a TLS ClientHello, a decoy whose
+// SNI is <name> and that reaches the middlebox but dies before the server; the kernel's
+// retransmission then carries the real ClientHello. Linux and Android, no root; see
+// decoy.Parse for the parts: "Decoy222.auto.chatgpt.com", "Decoy222.fullhello.17.chatgpt.com".
+// Not with "oob" or "ttl", and not under a finalmask that splits the ClientHello (fragment).
 const (
 	oobDialModeName      = "oob"
 	ttlDialModeName      = "ttl"
@@ -74,7 +87,7 @@ func (o dialModeOption) appliesTo(ipv6 bool) bool {
 	}
 }
 
-// dialModeOptions holds the parsed oob and ttl options of a dialMode.
+// dialModeOptions holds the parsed oob, ttl and Decoy222 options of a dialMode.
 type dialModeOptions struct {
 	oob     []dialModeOption
 	ttl     []dialModeOption

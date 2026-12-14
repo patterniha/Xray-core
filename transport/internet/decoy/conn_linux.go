@@ -18,6 +18,8 @@ import (
 
 var decoyVerdictWait = 3 * time.Second
 
+var ttls = newTTLCache()
+
 const (
 	decoyQueueWait = time.Second
 	decoyPoll      = time.Millisecond
