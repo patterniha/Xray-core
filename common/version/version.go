@@ -5,7 +5,7 @@ import "fmt"
 const (
 	Major byte = 26
 	Minor byte = 12
-	Patch byte = 14
+	Patch byte = 15
 )
 
 func String() string {
