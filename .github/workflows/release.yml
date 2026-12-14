@@ -2,6 +2,10 @@ name: Build and Release
 
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: "version, for example 26.12.15-embed.1"
+        required: true
 
 jobs:
   build:
@@ -64,6 +68,32 @@ jobs:
         with:
           name: Xray-${{ matrix.goos }}-${{ matrix.goarch }}
           path: ./build_assets/*
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download the builds
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          pattern: Xray-*
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          echo "$VERSION" | grep -Eq '^[0-9A-Za-z][0-9A-Za-z._-]*$' || { echo "bad version: $VERSION"; exit 1; }
+          cd dist
+          for d in Xray-*; do
+            if [ -f "$d/xray.exe" ]; then mv "$d/xray.exe" "xray-${d#Xray-}.exe"; else mv "$d/xray" "xray-${d#Xray-}"; fi
+          done
+          ls -l xray-*
+          gh release create "v$VERSION" xray-* --latest --target "$GITHUB_SHA" --title "Decoy222 $VERSION" --notes "Built from commit $GITHUB_SHA."
 
   windows-probe:
     runs-on: windows-latest
