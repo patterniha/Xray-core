@@ -2,10 +2,12 @@ package decoy
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/binary"
 	"encoding/hex"
+	"expvar"
 	"io"
 	gonet "net"
 	"strconv"
@@ -48,7 +50,13 @@ type decoyOption struct {
 	strict       bool
 
 	controllers []Controller
+	ctx         context.Context
+	hello       func(name string, below int) []byte
 }
+
+var counts = expvar.NewMap("decoy222")
+
+func Count(what string) { counts.Add(what, 1) }
 
 type Controller = func(network, address string, c syscall.RawConn) error
 
@@ -92,9 +100,9 @@ func Parse(spec string) (*Option, bool) {
 	return o, true
 }
 
-func NewConn(conn gonet.Conn, opt *Option, controllers []Controller) (gonet.Conn, error) {
+func NewConn(ctx context.Context, conn gonet.Conn, opt *Option, controllers []Controller) (gonet.Conn, error) {
 	o := *opt
-	o.controllers = controllers
+	o.controllers, o.ctx = controllers, ctx
 	return newDecoyConn(conn, &o)
 }
 
@@ -109,7 +117,7 @@ func (o *Option) EmbedTTL() int {
 	return 1
 }
 
-func (o *Option) EmbedHello() ([]byte, error) { return freshHello(o.decoy) }
+func (o *Option) EmbedName() string { return o.decoy }
 
 func SplitName(hello []byte) []byte {
 	start, end, ok := sniSpan(hello)
@@ -510,12 +518,19 @@ func buildDecoyPlan(data []byte, o *decoyOption) (plan decoyPlan, ok bool, err e
 		n := len(o.raw)
 		return decoyPlan{real: framed[:n], decoy: refreshed(o.raw, o.fresh), tail: framed[n:], how: "hex"}, true, nil
 	case decoyHello:
-		decoy, herr := freshHello(o.decoy)
-		if herr != nil {
-
-			return nameOnly("hostname (clienthello: no decoy ClientHello, " + herr.Error() + ")"), true, nil
+		var decoy, framed []byte
+		if o.hello != nil {
+			if decoy = o.hello(o.decoy, len(data)); decoy != nil {
+				framed = tlsRecordSplit(data, len(decoy))
+			}
 		}
-		framed := tlsRecordSplit(data, len(decoy))
+		if framed == nil {
+			var herr error
+			if decoy, herr = freshHello(o.decoy); herr != nil {
+				return nameOnly("hostname (clienthello: no decoy ClientHello, " + herr.Error() + ")"), true, nil
+			}
+			framed = tlsRecordSplit(data, len(decoy))
+		}
 		if framed == nil {
 			full := *o
 			full.method = decoyRecord

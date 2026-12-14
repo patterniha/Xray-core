@@ -79,7 +79,10 @@ func newDecoyConn(conn net.Conn, opt *decoyOption) (net.Conn, error) {
 			return nil, errors.New("Decoy222 can't be combined with tcpMptcp")
 		}
 	}
-	c := &decoyConn{Conn: conn, opt: opt, ipv6: isIPv6(conn.RemoteAddr()), ctx: context.Background()}
+	c := &decoyConn{Conn: conn, opt: opt, ipv6: isIPv6(conn.RemoteAddr()), ctx: opt.ctx}
+	if c.ctx == nil {
+		c.ctx = context.Background()
+	}
 	if opt.mode == dropAuto {
 
 		c.key = ttlKey(conn.LocalAddr(), conn.RemoteAddr())
@@ -105,6 +108,8 @@ func isIPv6(addr net.Addr) bool {
 }
 
 func (c *decoyConn) TcpMaskConn() {}
+
+func (c *decoyConn) SetDecoyHello(hello func(name string, below int) []byte) { c.opt.hello = hello }
 
 func (c *decoyConn) RawConn() net.Conn {
 	return c.Conn
@@ -159,6 +164,7 @@ func (c *decoyConn) unchanged(p []byte, why string) (int, error) {
 		c.Conn.Close()
 		return 0, errors.New("Decoy222 strict: connection to ", c.RemoteAddr(), " closed, ", why)
 	}
+	Count("unchanged")
 	errors.LogWarning(c.ctx, "Decoy222: ", why, " for ", c.RemoteAddr(), ", sent unchanged")
 	return c.Conn.Write(p)
 }
@@ -216,6 +222,9 @@ func (c *decoyConn) spoof(p []byte, skip int, first bool) (int, error) {
 		return sent, err
 	}
 	sent += len(plan.real)
+	if first {
+		Count("sent")
+	}
 	if fallback {
 		errors.LogWarning(c.ctx, "Decoy222: fell back to ", plan.how, " for ", c.RemoteAddr(), ", decoy sent with ", drop)
 	} else {
@@ -251,6 +260,7 @@ func (c *decoyConn) reportReached(kind dropMode) {
 	if !c.reported.CompareAndSwap(false, true) {
 		return
 	}
+	Count("reached")
 	switch kind {
 	case dropTTL:
 		ttls.reached(c.key, c.used)
@@ -356,6 +366,7 @@ func (c *decoyConn) verdict(raw syscall.RawConn, before, info *unix.TCPInfo) {
 				(info.Bytes_acked-before.Bytes_acked >= uint64(c.end) || time.Since(c.sent) < time.Second) {
 				return
 			}
+			Count("noreply")
 			errors.LogInfo(c.ctx, "Decoy222: ", c.RemoteAddr(), " sent no data after the decoy, closed: ", closed)
 			ttls.failed(c.key, c.used)
 			return

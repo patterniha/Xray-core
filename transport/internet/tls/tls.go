@@ -1,6 +1,7 @@
 package tls
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/tls"
@@ -205,9 +206,43 @@ func (c *UConn) ConnectionState() tls.ConnectionState {
 	return state
 }
 
+func decoyHello(name string, id utls.ClientHelloID) ([]byte, error) {
+	var raw []byte
+	for range 24 {
+		d := utls.UClient(nil, &utls.Config{ServerName: name, InsecureSkipVerify: true}, id)
+		if err := d.BuildHandshakeState(); err != nil {
+			return nil, err
+		}
+		raw = d.HandshakeState.Hello.Raw
+		if bytes.Index(raw, []byte(name)) < 1000 {
+			break
+		}
+		id.Seed = nil
+	}
+	return append([]byte{0x16, 3, 1, byte(len(raw) >> 8), byte(len(raw))}, raw...), nil
+}
+
 func EmbedDecoy(c net.Conn, u *utls.UConn) error {
 	for {
-		if d, ok := c.(interface{ EmbeddedDecoy() []byte }); ok {
+		if d, ok := c.(interface {
+			SetDecoyHello(func(name string, below int) []byte)
+		}); ok {
+			if id := u.ClientHelloID; id != utls.HelloGolang {
+				d.SetDecoyHello(func(name string, below int) []byte {
+					for range 4 {
+						if hello, err := decoyHello(name, id); err == nil && len(hello) < below {
+							return hello
+						}
+					}
+					return nil
+				})
+			}
+			return nil
+		}
+		if d, ok := c.(interface {
+			DecoyName() string
+			SetDecoy([]byte)
+		}); ok {
 			if u.ClientHelloID == utls.HelloGolang {
 				return nil
 			}
@@ -216,15 +251,24 @@ func EmbedDecoy(c net.Conn, u *utls.UConn) error {
 			if err := u.BuildHandshakeState(); err != nil {
 				return err
 			}
+			hello, err := decoyHello(d.DecoyName(), u.ClientHelloID)
+			if err != nil {
+				return err
+			}
+			d.SetDecoy(hello)
 			at := len(u.Extensions)
 			if at > 0 {
 				if _, psk := u.Extensions[at-1].(utls.PreSharedKeyExtension); psk {
 					at--
 				}
 			}
-			var id [1]byte
-			_, _ = rand.Read(id[:])
-			u.Extensions = slices.Insert(u.Extensions, at, utls.TLSExtension(&utls.GenericExtension{Id: 0xff02 + uint16(id[0])%0xfd, Data: d.EmbeddedDecoy()}))
+			var b [1]byte
+			_, _ = rand.Read(b[:])
+			id := 0xff02 + uint16(b[0])%0xfd
+			if id == 0xffce {
+				id++
+			}
+			u.Extensions = slices.Insert(u.Extensions, at, utls.TLSExtension(&utls.GenericExtension{Id: id, Data: hello}))
 			return u.BuildHandshakeState()
 		}
 		r, ok := c.(interface{ RawConn() net.Conn })

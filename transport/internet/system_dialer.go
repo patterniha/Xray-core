@@ -58,7 +58,7 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
 	// itself, since every dial of the outbound shares it.
 	var dialOpts *dialModeOptions
 	if dialMode := sockopt.GetDialMode(); dialMode != "" {
-		opts, err := parseDialMode(dialMode)
+		opts, err := cachedDialMode(dialMode)
 		if err != nil {
 			return nil, err
 		}
@@ -76,7 +76,7 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
 		})
 	}
 	if dialOpts != nil && dialOpts.fakeSni != nil && dest.Network == net.Network_TCP && dialOpts.fakeSni.Embedded() {
-		embedded, err := newEmbedConn(conn, dialOpts.fakeSni)
+		embedded, err := newEmbedConn(ctx, conn, dialOpts.fakeSni)
 		if err != nil {
 			conn.Close()
 			return nil, err
@@ -87,7 +87,7 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
 		ControllersLock.Lock()
 		controllers := slices.Clone(Controllers)
 		ControllersLock.Unlock()
-		decoyConn, err := decoy.NewConn(conn, dialOpts.fakeSni, controllers)
+		decoyConn, err := decoy.NewConn(ctx, conn, dialOpts.fakeSni, controllers)
 		if err != nil {
 			conn.Close()
 			return nil, err

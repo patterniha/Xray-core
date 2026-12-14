@@ -3,12 +3,14 @@
 package internet
 
 import (
+	"context"
+
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/transport/internet/decoy"
 )
 
-func newEmbedConn(net.Conn, *decoy.Option) (net.Conn, error) {
+func newEmbedConn(context.Context, net.Conn, *decoy.Option) (net.Conn, error) {
 	return nil, errors.New("Decoy222 embed needs a socket")
 }
 

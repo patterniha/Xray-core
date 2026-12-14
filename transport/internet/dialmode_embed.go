@@ -15,22 +15,23 @@ import (
 
 type embedConn struct {
 	net.Conn
+	ctx    context.Context
+	name   string
 	decoy  []byte
 	ttl    int
 	ipv6   bool
 	strict bool
 	done   bool
+	past   bool
 }
 
-func newEmbedConn(conn net.Conn, opt *decoy.Option) (net.Conn, error) {
-	hello, err := opt.EmbedHello()
-	if err != nil {
-		return nil, err
-	}
-	return &embedConn{Conn: conn, decoy: hello, ttl: opt.EmbedTTL(), ipv6: addrIsIPv6(conn.RemoteAddr()), strict: opt.Strict()}, nil
+func newEmbedConn(ctx context.Context, conn net.Conn, opt *decoy.Option) (net.Conn, error) {
+	return &embedConn{Conn: conn, ctx: ctx, name: opt.EmbedName(), ttl: opt.EmbedTTL(), ipv6: addrIsIPv6(conn.RemoteAddr()), strict: opt.Strict()}, nil
 }
 
-func (c *embedConn) EmbeddedDecoy() []byte { return c.decoy }
+func (c *embedConn) DecoyName() string { return c.name }
+
+func (c *embedConn) SetDecoy(hello []byte) { c.decoy = hello }
 
 func (c *embedConn) TcpMaskConn() {}
 
@@ -46,15 +47,26 @@ func (c *embedConn) SyscallConn() (syscall.RawConn, error) {
 }
 
 func (c *embedConn) unchanged(p []byte, why string) (int, error) {
+	c.past = true
 	if c.strict {
 		return 0, errors.New("Decoy222 embed strict: ", why)
 	}
-	errors.LogWarning(context.Background(), "Decoy222 embed: ", why, ", sent unchanged")
+	decoy.Count("unchanged")
+	errors.LogWarning(c.ctx, "Decoy222 embed: ", why, " for ", c.RemoteAddr(), ", sent unchanged")
 	return c.Conn.Write(p)
 }
 
 func (c *embedConn) Write(p []byte) (int, error) {
 	if c.done {
+		if !c.past {
+			if split := decoy.SplitName(p); split != nil {
+				if _, err := c.Conn.Write(split); err != nil {
+					return 0, err
+				}
+				return len(p), nil
+			}
+			c.past = len(p) > 0 && p[0] == 0x17
+		}
 		return c.Conn.Write(p)
 	}
 	c.done = true
@@ -62,7 +74,10 @@ func (c *embedConn) Write(p []byte) (int, error) {
 	if split := decoy.SplitName(p); split != nil {
 		p = split
 	}
-	at := bytes.Index(p, c.decoy)
+	at := 0
+	if len(c.decoy) > 0 {
+		at = bytes.Index(p, c.decoy)
+	}
 	if at <= 0 {
 		return c.unchanged(p, "the first write carries no decoy (needs TLS or REALITY with a uTLS fingerprint, whole in one write)")
 	}
@@ -88,5 +103,6 @@ func (c *embedConn) Write(p []byte) (int, error) {
 	if _, err := c.Conn.Write(p[at:]); err != nil {
 		return 0, err
 	}
+	decoy.Count("sent")
 	return whole, nil
 }

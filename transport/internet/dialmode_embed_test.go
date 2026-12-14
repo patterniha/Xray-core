@@ -45,7 +45,7 @@ func embedHandshake(t *testing.T, addr, name, spec string, fp *utls.ClientHelloI
 	}
 	t.Cleanup(func() { raw.Close() })
 	log := &writeLog{TCPConn: raw.(*net.TCPConn)}
-	conn, err := internet.NewEmbedConn(log, opt)
+	conn, err := internet.NewEmbedConn(context.Background(), log, opt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,7 +72,15 @@ func checkEmbedWrites(t *testing.T, log *writeLog, name, real string) {
 	if len(second) < 6 || second[0] != 0x16 || second[5] != 0x01 || !bytes.Contains(second, []byte(name)) {
 		t.Errorf("the second write does not start with a ClientHello for %s: % x", name, second[:min(len(second), 16)])
 	}
-	t.Logf("low TTL part %d bytes, then %d bytes starting with the decoy", len(first), len(second))
+	if at := bytes.Index(second, []byte(name)); at > 1000 {
+		t.Errorf("the decoy name sits at byte %d, past the first packet", at)
+	}
+	t.Logf("low TTL part %d bytes, then %d bytes starting with the decoy, its name at byte %d", len(first), len(second), bytes.Index(second, []byte(name)))
+}
+
+func suiteCount(hello []byte) int {
+	at := 43 + 1 + int(hello[43])
+	return (int(hello[at])<<8 | int(hello[at+1])) / 2
 }
 
 func TestEmbedDecoyHandshake(t *testing.T) {
@@ -111,6 +119,9 @@ func TestEmbedDecoyHandshake(t *testing.T) {
 			t.Fatalf("%s: server saw %q", fp, got)
 		}
 		checkEmbedWrites(t, log, "decoy.example", "real.example")
+		if a, b := suiteCount(log.writes[0]), suiteCount(log.writes[1]); a != b && fp != "randomized" {
+			t.Errorf("%s: the decoy has %d cipher suites, the real hello %d: not the same fingerprint", fp, b, a)
+		}
 	}
 
 	for _, spec := range []string{"embed.auto.decoy.example"} {
@@ -130,7 +141,7 @@ func websocketCase(t *testing.T, addr, spec string) {
 	}
 	defer raw.Close()
 	log := &writeLog{TCPConn: raw.(*net.TCPConn)}
-	conn, err := internet.NewEmbedConn(log, opt)
+	conn, err := internet.NewEmbedConn(context.Background(), log, opt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,7 +208,7 @@ func TestEmbedDecoyLive(t *testing.T) {
 	case "cut":
 		conn = &cutConn{Conn: log}
 	default:
-		if conn, err = internet.NewEmbedConn(log, opt); err != nil {
+		if conn, err = internet.NewEmbedConn(context.Background(), log, opt); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -267,5 +278,81 @@ func TestEmbedDecoyLive(t *testing.T) {
 	t.Logf("download %.2f MB of %.1f in %.1f s = %.2f MB/s (read ended: %v)", float64(got)/1e6, mb, d, float64(got)/1e6/d, err)
 	if got < int64(n) {
 		t.Fatal("download incomplete")
+	}
+}
+
+func TestEmbedDecoyRetry(t *testing.T) {
+	c, _ := cert.MustGenerate(nil, cert.DNSNames("real.example"))
+	pair, err := gotls.X509KeyPair(c.ToPEM())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := gotls.Listen("tcp", "127.0.0.1:0", &gotls.Config{Certificates: []gotls.Certificate{pair}, CurvePreferences: []gotls.CurveID{gotls.CurveP256}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			s, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer s.Close()
+				_ = s.SetDeadline(time.Now().Add(5 * time.Second))
+				_ = s.(*gotls.Conn).Handshake()
+			}()
+		}
+	}()
+	for _, fp := range []string{"chrome", "ios"} {
+		log := embedHandshake(t, ln.Addr().String(), "real.example", "embed.auto.decoy.example", tls.GetFingerprint(fp), true)
+		hellos := 0
+		for i, w := range log.writes {
+			if bytes.Contains(w, []byte("real.example")) {
+				t.Errorf("%s: write %d (%d bytes) carries the real name whole", fp, i+1, len(w))
+			}
+			if bytes.Contains(w, []byte("decoy.example")) {
+				hellos++
+			}
+		}
+		if hellos != 2 {
+			t.Fatalf("%s: want a retried ClientHello, saw the decoy in %d writes", fp, hellos)
+		}
+	}
+}
+
+type helloTaker struct {
+	net.Conn
+	hello func(name string, below int) []byte
+}
+
+func (h *helloTaker) SetDecoyHello(f func(name string, below int) []byte) { h.hello = f }
+
+func TestDecoyHelloFollowsFingerprint(t *testing.T) {
+	for _, fp := range []string{"chrome", "firefox", "safari", "edge", "ios"} {
+		id := tls.GetFingerprint(fp)
+		taker := &helloTaker{}
+		tls.UClient(taker, &gotls.Config{ServerName: "real.example"}, id)
+		if taker.hello == nil {
+			t.Fatal(fp, ": no decoy hello offered")
+		}
+		hello := taker.hello("chatgpt.com", 1<<16)
+		want := utls.UClient(nil, &utls.Config{ServerName: "real.example"}, *id)
+		if err := want.BuildHandshakeState(); err != nil {
+			t.Fatal(err)
+		}
+		real := append([]byte{0x16, 3, 1, 0, 0}, want.HandshakeState.Hello.Raw...)
+		if at := bytes.Index(hello, []byte("chatgpt.com")); at < 0 || at >= 1000 || suiteCount(hello) != suiteCount(real) {
+			t.Fatal(fp, ": the decoy is not this fingerprint's ClientHello for chatgpt.com")
+		}
+		if taker.hello("chatgpt.com", 10) != nil {
+			t.Fatal(fp, ": a decoy that does not fit was returned")
+		}
+	}
+	taker := &helloTaker{}
+	tls.UClient(taker, &gotls.Config{ServerName: "real.example"}, &utls.HelloGolang)
+	if taker.hello != nil {
+		t.Fatal("golang: a uTLS decoy offered without a uTLS fingerprint")
 	}
 }

@@ -3,6 +3,7 @@ package internet
 import (
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
@@ -103,6 +104,19 @@ func CheckDialMode(dialMode string) (spoof, anyOS bool, err error) {
 		return false, false, err
 	}
 	return opts.fakeSni != nil, opts.fakeSni != nil && opts.fakeSni.Embedded(), nil
+}
+
+var parsedDialModes sync.Map
+
+func cachedDialMode(dialMode string) (*dialModeOptions, error) {
+	if opts, ok := parsedDialModes.Load(dialMode); ok {
+		return opts.(*dialModeOptions), nil
+	}
+	opts, err := parseDialMode(dialMode)
+	if err == nil {
+		parsedDialModes.Store(dialMode, opts)
+	}
+	return opts, err
 }
 
 // parseDialMode splits a dialMode into its ";"-separated options and parses each. Within
