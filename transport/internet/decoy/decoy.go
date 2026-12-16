@@ -148,7 +148,7 @@ func Parse(spec string) (*Option, bool) {
 		o.raw, o.fresh = raw, freshSpans(raw)
 		return o, err == nil && len(raw) > tlsRecordHeader
 	}
-	if !ValidName(name) || !explicitDrop && !strings.Contains(name, ".") {
+	if !validName(name) || !explicitDrop && !strings.Contains(name, ".") {
 		return nil, false
 	}
 	o.decoy = strings.ToLower(name)
@@ -192,7 +192,7 @@ func SplitName(hello []byte) []byte {
 	return tlsRecordSplit(hello, (start+end)/2)
 }
 
-func ValidName(name string) bool {
+func validName(name string) bool {
 	if name == "" || len(name) > 253 || gonet.ParseIP(name) != nil {
 		return false
 	}
@@ -210,8 +210,8 @@ func ValidName(name string) bool {
 }
 
 type decoyPlan struct {
-	pre, real, decoy, tail []byte
-	how, why               string
+	real, decoy, tail []byte
+	how, why          string
 }
 
 func buildDecoyPlan(data []byte, o *decoyOption) (decoyPlan, bool) {

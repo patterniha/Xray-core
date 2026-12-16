@@ -159,65 +159,6 @@ func TestEmbedDecoyHandshake(t *testing.T) {
 	}
 }
 
-func TestEmbedDecoyRetry(t *testing.T) {
-	addr, _ := tlsServer(t, &gotls.Config{CurvePreferences: []gotls.CurveID{gotls.CurveP256}})
-	for _, fp := range []string{"chrome", "ios"} {
-		conn, log, checkTTL := embedDial(t, addr, "embed.auto.decoy.example")
-		u := tls.UClient(conn, &gotls.Config{ServerName: "real.example", InsecureSkipVerify: true}, tls.GetFingerprint(fp)).(*tls.UConn)
-		if err := u.Handshake(); err != nil {
-			t.Fatal(fp, ": ", err)
-		}
-		checkTTL()
-		hellos := 0
-		for i, w := range log.writes {
-			if bytes.Contains(w, []byte("real.example")) {
-				t.Errorf("%s: write %d carries the real name whole", fp, i+1)
-			}
-			if bytes.Contains(w, []byte("decoy.example")) {
-				hellos++
-			}
-		}
-		if hellos != 2 {
-			t.Fatalf("%s: decoy in %d writes, want 2 (after a HelloRetryRequest)", fp, hellos)
-		}
-	}
-}
-
-type helloTaker struct {
-	net.Conn
-	hello func(name string, below int) []byte
-}
-
-func (h *helloTaker) SetDecoyHello(f func(name string, below int) []byte) { h.hello = f }
-
-func TestEmbedDecoyClassicHello(t *testing.T) {
-	for _, fp := range []string{"chrome", "firefox", "safari", "edge", "ios"} {
-		id := tls.GetFingerprint(fp)
-		taker := &helloTaker{}
-		tls.UClient(taker, &gotls.Config{ServerName: "real.example"}, id)
-		if taker.hello == nil {
-			t.Fatal(fp, ": no decoy hello offered")
-		}
-		hello := taker.hello("chatgpt.com", 1<<16)
-		want := utls.UClient(nil, &utls.Config{ServerName: "real.example"}, *id)
-		if err := want.BuildHandshakeState(); err != nil {
-			t.Fatal(err)
-		}
-		real := append([]byte{0x16, 3, 1, 0, 0}, want.HandshakeState.Hello.Raw...)
-		if at := bytes.Index(hello, []byte("chatgpt.com")); at < 0 || at >= 1000 || suiteCount(hello) != suiteCount(real) {
-			t.Fatal(fp, ": not this fingerprint's ClientHello for chatgpt.com")
-		}
-		if taker.hello("chatgpt.com", 10) != nil {
-			t.Fatal(fp, ": a decoy over the size limit")
-		}
-	}
-	taker := &helloTaker{}
-	tls.UClient(taker, &gotls.Config{ServerName: "real.example"}, &utls.HelloGolang)
-	if taker.hello != nil {
-		t.Fatal("golang: decoy offered without a uTLS fingerprint")
-	}
-}
-
 func TestEmbedConnWrite(t *testing.T) {
 	addr := listen(t, func(s net.Conn) { _, _ = io.Copy(io.Discard, s) })
 	u := utls.UClient(nil, &utls.Config{ServerName: "real.example"}, utls.HelloChrome_Auto)

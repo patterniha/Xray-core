@@ -195,11 +195,11 @@ func TestPlanPerMethod(t *testing.T) {
 		if !ok || plan.how != c.how || plan.why != "" || len(plan.real) != len(plan.decoy) {
 			t.Fatalf("%s: ok %v, how %q, why %q, real %d, decoy %d", c.spec, ok, plan.how, plan.why, len(plan.real), len(plan.decoy))
 		}
-		stream := append(append(append([]byte{}, plan.pre...), plan.real...), plan.tail...)
+		stream := append(append([]byte{}, plan.real...), plan.tail...)
 		if !bytes.Equal(reassemble(t, stream), reassemble(t, data)) {
 			t.Fatalf("%s: the real stream changed", c.spec)
 		}
-		seen := append(append(append([]byte{}, plan.pre...), plan.decoy...), plan.tail...)
+		seen := append(append([]byte{}, plan.decoy...), plan.tail...)
 		if c.name != "" && !strings.HasSuffix(nameOf(t, seen), c.name) || !bytes.HasPrefix(seen, []byte(c.prefix)) {
 			t.Fatalf("%s: the middlebox reads %q", c.spec, seen[:60])
 		}

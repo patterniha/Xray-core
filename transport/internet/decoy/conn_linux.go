@@ -182,11 +182,11 @@ func (c *decoyConn) spoof(p []byte, skip int, first bool) (int, error) {
 	if !ok {
 		return c.unchanged(p, "no way to drop the decoy is known")
 	}
-	plan.pre = append(p[:skip:skip], plan.pre...)
+	pre := p[:skip]
 	before := tcpInfo(c.raw)
 	sent := 0
-	if len(plan.pre) > 0 {
-		n, err := c.Conn.Write(plan.pre)
+	if len(pre) > 0 {
+		n, err := c.Conn.Write(pre)
 		sent += n
 		if err != nil {
 			return sent, err
@@ -194,7 +194,7 @@ func (c *decoyConn) spoof(p []byte, skip int, first bool) (int, error) {
 	}
 	if first {
 		// set before the send: the answer can arrive before decoySend returns
-		c.drop, c.end, c.sent = drop, len(plan.pre)+len(plan.real), time.Now()
+		c.drop, c.end, c.sent = drop, len(pre)+len(plan.real), time.Now()
 		if drop.kind == dropTTL {
 			if sid := helloSessionID(plan.decoy); sid != nil && !bytes.Equal(sid, helloSessionID(p)) {
 				c.sid.Store(&sid)
@@ -589,13 +589,13 @@ func decoySend(raw syscall.RawConn, ip net.IP, real, decoy []byte, drop decoyDro
 	}
 	err = buf.send(raw)
 	if err == nil && !waitSent(raw, settle) {
-		// still queued: overwritten now, the real bytes would leave with the decoy's TTL
+		// still queued: overwriting now would send the real bytes with the decoy's drop
 		err = fmt.Errorf("the decoy was not sent within %v", decoyQueueWait)
 	}
 	if err == nil {
 		copy(buf.mem, real)
 	}
-	// restore at once: a retransmit must carry the swapped-in real bytes with the normal TTL
+	// restore at once: a retransmit must carry the swapped-in real bytes without the drop
 	var rerr error
 	if cerr := raw.Control(func(fd uintptr) { rerr = undo(int(fd)) }); cerr != nil {
 		rerr = cerr

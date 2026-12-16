@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -18,10 +19,10 @@ import (
 )
 
 var cmdDecoy = &base.Command{
-	UsageLine: "{{.Exec}} tls decoy [-addr <ip:port>] [-hex <text>] [<dialMode>]",
+	UsageLine: "{{.Exec}} tls decoy222 [-addr <ip:port>] [-hex <text>] [<dialMode>]",
 	Short:     "Check a Decoy222 dialMode",
 	Long: `
-Check a Decoy222 dialMode and print what it means.
+Check a Decoy222 dialMode and print what it means. The leading "Decoy222." can be left out.
 
 Arguments:
 
@@ -41,6 +42,8 @@ var (
 	decoyAddr = cmdDecoy.Flag.String("addr", "", "")
 	decoyText = cmdDecoy.Flag.String("hex", "", "")
 )
+
+var otherDialMode = regexp.MustCompile(`^(oob|ttl)[46]?\.[0-9,_]+(;|$)`)
 
 func hexDialMode(text string) (string, error) {
 	raw, err := strconv.Unquote(`"` + strings.NewReplacer(`"`, `\"`, "\r", `\r`, "\n", `\n`).Replace(text) + `"`)
@@ -91,6 +94,9 @@ func executeDecoy(cmd *base.Command, args []string) {
 }
 
 func describeDecoy(w io.Writer, dialMode string) error {
+	if low := strings.ToLower(dialMode); !strings.HasPrefix(low, "decoy222.") && !otherDialMode.MatchString(low) {
+		dialMode = "Decoy222." + dialMode
+	}
 	o, err := internet.CheckDialMode(dialMode)
 	if err != nil {
 		return err

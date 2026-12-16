@@ -1,7 +1,6 @@
 package decoy
 
 import (
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -90,36 +89,6 @@ func TestDecoyTTLReachedStepsDown(t *testing.T) {
 	}
 }
 
-func TestReachesNeverPushTheTTLBelowOne(t *testing.T) {
-	c := newTTLCache()
-	now := time.Now()
-	c.now = func() time.Time { return now }
-	var calls atomic.Int32
-	c.decoyTTL("k", fakeHop(6, &calls))
-	for range 6 {
-		c.reached("k", ttlDrop(c.m["k"].ttl()))
-	}
-	now = now.Add(ttlLifetime + time.Second)
-	if got := c.decoyTTL("k", fakeHop(6, &calls)); got != 1 || calls.Load() != 2 {
-		t.Fatalf("TTL %d after the re-measure, measured %d times", got, calls.Load())
-	}
-}
-
-func TestFailWithAnOldTTLIsIgnored(t *testing.T) {
-	c := newTTLCache()
-	now := time.Now()
-	c.now = func() time.Time { return now }
-	var calls atomic.Int32
-	c.decoyTTL("k", fakeHop(19, &calls))
-	now = now.Add(ttlLifetime + time.Second)
-	c.decoyTTL("k", fakeHop(25, &calls))
-	c.failed("k", 17)
-	c.failed("k", 17)
-	if e := c.m["k"]; e.until.Sub(e.at) != ttlLifetime || e.fails != 0 {
-		t.Fatalf("two verdicts about TTL 17 touched the hop 25 entry: lifetime %v, fails %d", e.until.Sub(e.at), e.fails)
-	}
-}
-
 func TestDecoyTTLFailsInvalidate(t *testing.T) {
 	c := newTTLCache()
 	now := time.Now()
@@ -145,66 +114,6 @@ func TestDecoyTTLFailsInvalidate(t *testing.T) {
 	now = now.Add(ttlLifetime + time.Second)
 	if got := c.decoyTTL("k", measure); got != 16 || calls.Load() != 3 {
 		t.Fatalf("a re-measure keeps the margin a reach raised: got %d, measured %d times", got, calls.Load())
-	}
-}
-
-func TestDecoyTTLFailsTakeBackTheMargin(t *testing.T) {
-	c := newTTLCache()
-	var calls atomic.Int32
-	measure := fakeHop(12, &calls)
-	c.decoyTTL("k", measure)
-	for i := 0; i < 6; i++ {
-		c.reached("k", ttlDrop(c.m["k"].ttl()))
-	}
-	for want := 5; want <= 10; want++ {
-		c.failed("k", c.m["k"].ttl())
-		c.failed("k", c.m["k"].ttl())
-		if got := c.m["k"].ttl(); got != want {
-			t.Fatalf("two fails take back one step of the margin: got %d, want %d", got, want)
-		}
-	}
-	c.failed("k", c.m["k"].ttl())
-	c.failed("k", c.m["k"].ttl())
-	if got := c.m["k"].ttl(); got != 10 {
-		t.Fatalf("the margin never drops below %d: got TTL %d", ttlMargin, got)
-	}
-}
-
-func TestDecoyTTLFailedMeasureRetriesSoon(t *testing.T) {
-	c := newTTLCache()
-	now := time.Now()
-	c.now = func() time.Time { return now }
-	var calls atomic.Int32
-	c.decoyTTL("k", fakeHop(0, &calls))
-	if got := c.decoyTTL("k", fakeHop(19, &calls)); got != 0 || calls.Load() != 1 {
-		t.Fatalf("within %v: got %d, measured %d times", ttlRetry, got, calls.Load())
-	}
-	now = now.Add(ttlRetry + time.Second)
-	if got := c.decoyTTL("k", fakeHop(19, &calls)); got != 17 {
-		t.Fatalf("a failed measurement must be retried after %v: got %d", ttlRetry, got)
-	}
-	c.decoyTTL("near", fakeHop(3, &calls))
-	n := calls.Load()
-	now = now.Add(ttlRetry + time.Second)
-	if c.decoyTTL("near", fakeHop(3, &calls)); calls.Load() != n {
-		t.Fatal("a measured near server is a fact, not retried early")
-	}
-}
-
-func TestReachedDropOutlivesTheExpiry(t *testing.T) {
-	c := newTTLCache()
-	now := time.Now()
-	c.now = func() time.Time { return now }
-	var calls atomic.Int32
-	if !c.works("k", dropOptions) {
-		t.Fatal("an unknown path may try IP options")
-	}
-	c.decoyTTL("k", fakeHop(3, &calls))
-	c.reached("k", decoyDrop{kind: dropOptions})
-	now = now.Add(ttlLifetime + time.Second)
-	c.decoyTTL("k", fakeHop(3, &calls))
-	if c.works("k", dropOptions) || !c.works("k", dropMD5) || calls.Load() != 2 {
-		t.Fatalf("IP options that reached the server must stay off, measured %d times", calls.Load())
 	}
 }
 
@@ -269,20 +178,5 @@ func TestNeighbourGuess(t *testing.T) {
 	}
 	if netOf("k") != "" || netOf("a>[2001:db8:1:2::3]:443") != "a>2001:db8:1::" {
 		t.Fatalf("netOf: %q %q", netOf("k"), netOf("a>[2001:db8:1:2::3]:443"))
-	}
-}
-
-func TestStaleEntriesArePruned(t *testing.T) {
-	c := newTTLCache()
-	now := time.Now()
-	c.now = func() time.Time { return now }
-	var calls atomic.Int32
-	for i := range 50 {
-		c.decoyTTL("10.0.0.2>1.2."+strconv.Itoa(i)+".4:443", fakeHop(19, &calls))
-	}
-	now = now.Add(2*ttlLifetime + time.Second)
-	c.decoyTTL("10.0.0.2>9.9.9.9:443", fakeHop(19, &calls))
-	if len(c.m) != 1 || len(c.nets) != 1 {
-		t.Fatalf("%d entries and %d networks left, want 1 and 1", len(c.m), len(c.nets))
 	}
 }

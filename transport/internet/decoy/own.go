@@ -13,7 +13,10 @@ var lookupDecoy = func(ctx context.Context, name string) ([]gonet.IP, error) {
 	return gonet.DefaultResolver.LookupIP(ctx, "ip", name)
 }
 
-var foreignSeen sync.Map
+var (
+	foreignMu   sync.Mutex
+	foreignSeen = map[string]bool{}
+)
 
 // Some filters honour an allowed name only on that name's own addresses.
 func foreignAddress(ctx context.Context, name string, ip gonet.IP) bool {
@@ -35,7 +38,15 @@ func warnForeignAddress(ctx context.Context, name string, ip gonet.IP) {
 	if name == "" {
 		return
 	}
-	if _, seen := foreignSeen.LoadOrStore(name+"|"+ip.String(), true); seen {
+	key := name + "|" + ip.String()
+	foreignMu.Lock()
+	seen := foreignSeen[key]
+	if len(foreignSeen) >= 1024 {
+		clear(foreignSeen)
+	}
+	foreignSeen[key] = true
+	foreignMu.Unlock()
+	if seen {
 		return
 	}
 	if foreignAddress(context.WithoutCancel(ctx), name, ip) {
