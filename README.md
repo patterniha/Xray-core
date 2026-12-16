@@ -51,15 +51,16 @@ examples
 
 to check a dialMode from the terminal:
 
-    xray tls decoy [-addr <ip:port>] <dialMode>
-    xray tls decoy -hex <text>
+    xray tls decoy222 [-addr <ip:port>] <dialMode>
+    xray tls decoy222 -hex <text>
 
     (hex format)
 
 
-    $ xray tls decoy -addr 1.1.1.1:443 Decoy222.post.chess.com
+    $ xray tls decoy222 -addr 1.1.1.1:443 post.chess.com
     dialMode: valid
     strict: false
+    dns: false
     method: post
     drop: auto
     decoy name: chess.com
