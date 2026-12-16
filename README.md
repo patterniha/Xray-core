@@ -33,12 +33,14 @@ method = what it sees (default hello)
 
 drop = how the decoy dies before the server (default: measured)
 
-    nothing   measures the hops to the server and uses hop - 2 as ttl. if no ttl can work it tries ipopt (inoop), and if that can't work either, md5 when the kernel has it. what reached the server once is not tried on that server again. for embed it is ttl 1
-    1..255    that ttl
+    nothing  n-2 (auto)
+
+
+    1..255    num ttl
     
-    ipopt     adds noop ip options, paths that drop packets with options drop the decoy. ipv4 only, not with embed
+    ipopt    noop ip header
     
-    md5       a tcp md5 signature the server rejects. the kernel needs to support it, not with embed
+    md5      tcp md5 sign . if supported
 
 examples
 
