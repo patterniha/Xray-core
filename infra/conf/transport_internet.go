@@ -237,17 +237,17 @@ func (c *StreamConfig) Build() (*internet.StreamConfig, error) {
 			return nil, errors.New("Failed to build sockopt.").Base(err)
 		}
 		config.SocketSettings = ss
-		if _, embed, _ := internet.CheckDialMode(c.SocketSettings.DialMode); embed {
+		if o, _ := internet.CheckDialMode(c.SocketSettings.DialMode); o != nil && o.Embedded() {
 			name := ""
 			if c.TLSSettings != nil {
 				name = strings.ToLower(c.TLSSettings.Fingerprint)
 			}
 			fp := tls.GetFingerprint(name)
 			if security := strings.ToLower(c.Security); security != "reality" && (security != "tls" || fp == nil || fp.Client == utls.HelloGolang.Client) {
-				errors.LogWarning(context.Background(), `dialMode "Decoy222" embed sends no decoy here: it needs "security" "tls" with a uTLS "fingerprint", or "reality"`)
+				errors.LogWarning(context.Background(), `dialMode "Decoy222" embed needs "security" "tls" with a uTLS "fingerprint", or "reality"`)
 			}
 			if m := c.FinalMask; m != nil && len(m.Tcp)+len(m.Tcp4)+len(m.Tcp6) > 0 {
-				errors.LogWarning(context.Background(), `dialMode "Decoy222" embed sends no decoy under a tcp "finalmask": the ClientHello no longer leaves in one write`)
+				errors.LogWarning(context.Background(), `dialMode "Decoy222" embed does not work under a tcp "finalmask"`)
 			}
 		}
 	}

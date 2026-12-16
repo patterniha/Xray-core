@@ -11,27 +11,9 @@ import (
 	"syscall"
 	"testing"
 	"time"
-	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
-
-func TestClassify(t *testing.T) {
-	before := &unix.TCPInfo{Total_retrans: 1, Bytes_retrans: 100}
-	cases := []struct {
-		after unix.TCPInfo
-		want  outcome
-	}{
-		{unix.TCPInfo{Total_retrans: 1, Bytes_retrans: 100}, outcomeReached},
-		{unix.TCPInfo{Total_retrans: 2, Bytes_retrans: 400}, outcomeDropped},
-		{unix.TCPInfo{Total_retrans: 2, Bytes_retrans: 100}, outcomeDropped},
-	}
-	for _, c := range cases {
-		if got := classify(before, &c.after); got != c.want {
-			t.Errorf("%+v: got %v, want %v", c.after, got, c.want)
-		}
-	}
-}
 
 func loopbackConn(t *testing.T, d *net.Dialer) (net.Listener, net.Conn, syscall.RawConn) {
 	t.Helper()
@@ -49,11 +31,32 @@ func loopbackConn(t *testing.T, d *net.Dialer) (net.Listener, net.Conn, syscall.
 	return ln, conn, raw
 }
 
-func TestMeasureHopLoopback(t *testing.T) {
-	ln, _, raw := loopbackConn(t, &net.Dialer{})
-	if hop := measureHop(context.Background(), raw, ln.Addr().(*net.TCPAddr), false, nil); hop != ttlNearest-1 {
-		t.Fatalf("got hop %d, want %d (nearer than ttlNearest)", hop, ttlNearest-1)
+func accept(t *testing.T, ln net.Listener) net.Conn {
+	t.Helper()
+	s, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
 	}
+	t.Cleanup(func() { s.Close() })
+	return s
+}
+
+// testConn wraps conn for opt; an auto drop uses the TTL cache entry "k", hop 19, TTL 17.
+func testConn(t *testing.T, conn net.Conn, opt *decoyOption) *decoyConn {
+	t.Helper()
+	wrapped, err := newDecoyConn(context.Background(), conn, opt, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := wrapped.(*decoyConn)
+	if c.key != "" {
+		old := ttls
+		t.Cleanup(func() { ttls = old })
+		ttls = newTTLCache()
+		ttls.m["k"] = &ttlEntry{hop: 19, margin: ttlMargin, at: time.Now(), until: time.Now().Add(ttlLifetime)}
+		c.key, c.drop = "k", ttlDrop(17)
+	}
+	return c
 }
 
 func openFDs(t *testing.T) int {
@@ -77,7 +80,7 @@ func TestMeasureHopClosesEverySocket(t *testing.T) {
 		t.Fatalf("a closed port: got hop %d, want 0", hop)
 	}
 	if hop := measureHop(context.Background(), raw, ln.Addr().(*net.TCPAddr), false, nil); hop != ttlNearest-1 {
-		t.Fatalf("got hop %d, want %d (nearer than ttlNearest)", hop, ttlNearest-1)
+		t.Fatalf("loopback: got hop %d, want %d (nearer than ttlNearest)", hop, ttlNearest-1)
 	}
 	if after := openFDs(t); after != before {
 		t.Fatalf("%d fds open before, %d after", before, after)
@@ -95,7 +98,7 @@ func TestMeasureHopRunsTheDialerControllers(t *testing.T) {
 	}}
 	ln, _, raw := loopbackConn(t, &net.Dialer{})
 	if hop := measureHop(context.Background(), raw, ln.Addr().(*net.TCPAddr), false, controllers); hop != ttlNearest-1 {
-		t.Fatalf("got hop %d, want %d (nearer than ttlNearest)", hop, ttlNearest-1)
+		t.Fatalf("got hop %d, want %d", hop, ttlNearest-1)
 	}
 	if want := int32(len(hopCoarse) + hopFineTries); probes.Load() != want {
 		t.Fatalf("the controllers saw %d probes, want %d", probes.Load(), want)
@@ -126,82 +129,81 @@ func TestMeasureHopCopiesSocketRoute(t *testing.T) {
 		}
 	}
 	if hop := measureHop(context.Background(), raw, ln.Addr().(*net.TCPAddr), false, nil); hop != ttlNearest-1 {
-		t.Fatalf("got hop %d, want %d (nearer than ttlNearest)", hop, ttlNearest-1)
+		t.Fatalf("got hop %d, want %d", hop, ttlNearest-1)
 	}
 	if want := len(hopCoarse) + hopFineTries; probes != want {
 		t.Fatalf("%d probes, want %d", probes, want)
 	}
 }
 
+func TestClosedConnIsMeasuredAgain(t *testing.T) {
+	_, conn, _ := loopbackConn(t, &net.Dialer{})
+	c := testConn(t, conn, &decoyOption{})
+	delete(ttls.m, "k")
+	conn.Close()
+	c.autoTTL()
+	if e := ttls.m["k"]; e.until.After(e.at) {
+		t.Fatalf("a locally closed conn recorded the path as unmeasurable: hop %d for %v", e.hop, e.until.Sub(e.at))
+	}
+}
+
 func TestVerdict(t *testing.T) {
-	defer func(old *ttlCache, wait time.Duration) { ttls, decoyVerdictWait = old, wait }(ttls, decoyVerdictWait)
+	defer func(wait time.Duration) { decoyVerdictWait = wait }(decoyVerdictWait)
 	decoyVerdictWait = 100 * time.Millisecond
-	for _, server := range []string{"data", "reset", "close", "silent"} {
-		ttls = newTTLCache()
-		now := time.Now()
-		ttls.m["k"] = &ttlEntry{hop: 19, margin: ttlMargin, fails: 1, at: now, until: now.Add(ttlLifetime)}
+	for _, c := range []struct {
+		server string
+		failed bool
+	}{
+		{"data", false},
+		{"reset", true},
+		{"close", true},
+		{"silent", true},
+		{"we close first", false},
+	} {
 		ln, conn, raw := loopbackConn(t, &net.Dialer{})
-		s, err := ln.Accept()
-		if err != nil {
-			t.Fatal(err)
-		}
+		d := testConn(t, conn, &decoyOption{})
+		ttls.m["k"].fails = 1
+		s := accept(t, ln)
 		before := tcpInfo(raw)
-		switch server {
+		switch c.server {
 		case "data":
 			_, _ = s.Write([]byte("x"))
-			defer s.Close()
 		case "reset":
 			_ = s.(*net.TCPConn).SetLinger(0)
 			s.Close()
 		case "close":
 			s.Close()
-		case "silent":
-			defer s.Close()
+		case "we close first":
+			d.Close()
 		}
-		(&decoyConn{Conn: conn, ctx: context.Background(), key: "k", used: 17}).verdict(raw, before, before)
+		d.verdict(before, before)
 		e := ttls.m["k"]
-
-		early := e != nil && !e.until.After(e.at.Add(ttlRetry))
-		if server == "data" && (e == nil || e.fails != 0 || early) || server != "data" && !early {
-			t.Fatalf("server %s: entry %+v", server, e)
+		if failed := !e.until.After(e.at.Add(ttlRetry)); failed != c.failed || c.server == "data" && e.fails != 0 || c.server == "we close first" && e.fails != 1 {
+			t.Errorf("server %s: entry %+v", c.server, e)
 		}
 	}
 }
 
-func TestWatchSeesAReachBehindAQuickClose(t *testing.T) {
-	defer func(old *ttlCache) { ttls = old }(ttls)
-	ttls = newTTLCache()
-	ttls.m["k"] = &ttlEntry{hop: 19, margin: ttlMargin, at: time.Now(), until: time.Now().Add(ttlLifetime)}
+func TestWatchSeesAReachAfterClose(t *testing.T) {
 	ln, conn, raw := loopbackConn(t, &net.Dialer{})
-	s, err := ln.Accept()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
-	c := &decoyConn{Conn: conn, opt: &decoyOption{mode: dropAuto}, ctx: context.Background(), key: "k", used: 17, end: 5}
+	s := accept(t, ln)
+	c := testConn(t, conn, &decoyOption{})
+	c.end = 5
 	before := tcpInfo(raw)
-	if _, err := conn.Write([]byte("decoy")); err != nil {
-		t.Fatal(err)
-	}
-	buf := make([]byte, 16)
-	if _, err := s.Read(buf); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.Write([]byte("answer to the decoy")); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := conn.Read(buf); err != nil {
-		t.Fatal(err)
-	}
+	buf := make([]byte, 32)
+	_, _ = conn.Write([]byte("decoy"))
+	_, _ = s.Read(buf)
+	_, _ = s.Write([]byte("answer to the decoy"))
+	_, _ = conn.Read(buf)
 	c.Close()
-	c.watchDecoy(raw, before, decoyDrop{kind: dropTTL, ttl: 17}, 5)
+	c.Close()
+	c.watchDecoy(before)
 	if e := ttls.m["k"]; e.ttl() != 16 || e.fails != 0 {
-		t.Fatalf("a reach seen at the close must lower the TTL and not count as a failure: TTL %d, fails %d", e.ttl(), e.fails)
+		t.Fatalf("a reach seen after Close must lower the TTL and not count as a failure: TTL %d, fails %d", e.ttl(), e.fails)
 	}
 }
 
 func TestWatchJudgesByTheDecoyBytes(t *testing.T) {
-	defer func(old *ttlCache) { ttls = old }(ttls)
 	before := &unix.TCPInfo{Bytes_acked: 1, Bytes_received: 1}
 	for _, c := range []struct {
 		name    string
@@ -213,13 +215,12 @@ func TestWatchJudgesByTheDecoyBytes(t *testing.T) {
 		{"decoy resent, then acked", unix.TCPInfo{Bytes_acked: 1581, Total_retrans: 1, Bytes_retrans: 292, Bytes_received: 2800, State: unix.BPF_TCP_ESTABLISHED}, 17},
 		{"only a part of the decoy acked", unix.TCPInfo{Bytes_acked: 101, Unacked: 1, State: unix.BPF_TCP_ESTABLISHED}, 17},
 	} {
-		ttls = newTTLCache()
-		ttls.m["k"] = &ttlEntry{hop: 19, margin: ttlMargin, at: time.Now(), until: time.Now().Add(ttlLifetime)}
-		_, conn, raw := loopbackConn(t, &net.Dialer{})
+		_, conn, _ := loopbackConn(t, &net.Dialer{})
+		d := testConn(t, conn, &decoyOption{})
+		d.end = 292
 		conn.Close()
-		d := &decoyConn{Conn: conn, opt: &decoyOption{mode: dropAuto}, ctx: context.Background(), key: "k", used: 17, end: 292}
 		d.closing.Store(&c.closing)
-		d.watchDecoy(raw, before, decoyDrop{kind: dropTTL, ttl: 17}, 292)
+		d.watchDecoy(before)
 		if got := ttls.m["k"].ttl(); got != c.want {
 			t.Errorf("%s: TTL %d, want %d", c.name, got, c.want)
 		}
@@ -227,230 +228,208 @@ func TestWatchJudgesByTheDecoyBytes(t *testing.T) {
 }
 
 func TestReadSpotsAnAnsweredDecoy(t *testing.T) {
-	defer func(old *ttlCache) { ttls = old }(ttls)
-	hello := func(sid byte) []byte {
+	serverHello := func(sid byte) []byte {
 		b := make([]byte, tlsSessionIDAt+1+32)
 		b[0], b[tlsSessionIDAt] = tlsHandshakeRecord, 32
 		b[tlsSessionIDAt+1] = sid
 		return b
 	}
-
 	for _, c := range []struct {
 		answer byte
 		want   int
 	}{{1, 17}, {2, 16}, {3, 17}} {
-		ttls = newTTLCache()
-		ttls.m["k"] = &ttlEntry{hop: 19, margin: ttlMargin, at: time.Now(), until: time.Now().Add(ttlLifetime)}
-		client, server := net.Pipe()
-		conn := &decoyConn{Conn: client, ctx: context.Background(), key: "k", used: 17}
-		sid := helloSessionID(hello(2))
-		conn.sid.Store(&sid)
-
-		go func() { server.Write(hello(c.answer)); server.Close() }()
-		conn.Read(make([]byte, 100))
+		ln, conn, _ := loopbackConn(t, &net.Dialer{})
+		d := testConn(t, conn, &decoyOption{})
+		sid := helloSessionID(serverHello(2))
+		d.sid.Store(&sid)
+		_, _ = accept(t, ln).Write(serverHello(c.answer))
+		_, _ = io.ReadFull(d, make([]byte, len(serverHello(0))))
 		if got := ttls.m["k"].ttl(); got != c.want {
 			t.Errorf("ServerHello session ID %d: TTL %d, want %d", c.answer, got, c.want)
 		}
 	}
 }
 
-func TestPickDropFallback(t *testing.T) {
+func TestPickDropChain(t *testing.T) {
 	defer func(old *ttlCache) { ttls = old }(ttls)
 	ttls = newTTLCache()
 	until := time.Now().Add(ttlLifetime)
 	ttls.m["near"] = &ttlEntry{hop: 3, margin: ttlMargin, at: time.Now(), until: until}
 	ttls.m["far"] = &ttlEntry{hop: 19, margin: ttlMargin, at: time.Now(), until: until}
-	ttls.m["options reached"] = &ttlEntry{hop: 3, margin: ttlMargin, optionsBad: true, at: time.Now(), until: until}
-	cases := []struct {
-		key        string
-		noop, ipv6 bool
-		want       decoyDrop
+	ttls.m["options reached"] = &ttlEntry{hop: 3, margin: ttlMargin, at: time.Now(), until: until}
+	ttls.m["options reached"].bad[dropOptions] = true
+	ttls.m["both reached"] = &ttlEntry{hop: 3, margin: ttlMargin, at: time.Now(), until: until}
+	ttls.m["both reached"].bad = [dropKinds]bool{dropOptions: true, dropMD5: true}
+	defer func(old func() bool) { md5Supported = old }(md5Supported)
+	for _, c := range []struct {
+		key       string
+		ipv6, md5 bool
+		want      decoyDrop
+		ok        bool
 	}{
-		{"near", true, false, decoyDrop{kind: dropOptions}},
-		{"near", false, false, decoyDrop{}},
-		{"near", true, true, decoyDrop{}},
-		{"far", true, false, decoyDrop{kind: dropTTL, ttl: 17}},
-		{"options reached", true, false, decoyDrop{}},
+		{"far", false, true, ttlDrop(17), true},
+		{"near", false, true, decoyDrop{kind: dropOptions}, true},
+		{"near", true, true, decoyDrop{kind: dropMD5}, true},
+		{"near", true, false, decoyDrop{}, false},
+		{"options reached", false, true, decoyDrop{kind: dropMD5}, true},
+		{"options reached", false, false, decoyDrop{}, false},
+		{"both reached", false, true, decoyDrop{}, false},
+	} {
+		md5Supported = func() bool { return c.md5 }
+		conn := &decoyConn{opt: &decoyOption{}, ipv6: c.ipv6, key: c.key}
+		if got, ok := conn.pickDrop(); got != c.want || ok != c.ok {
+			t.Errorf("%+v: got %v, %v", c, got, ok)
+		}
 	}
-	for _, c := range cases {
-		conn := &decoyConn{opt: &decoyOption{noopFallback: c.noop}, ipv6: c.ipv6, key: c.key}
-		if got := conn.pickDrop(); got != c.want {
-			t.Errorf("%+v: got %v", c, got)
+	for _, c := range []struct {
+		drop decoyDrop
+		ipv6 bool
+		ok   bool
+	}{
+		{ttlDrop(5), true, true},
+		{decoyDrop{kind: dropOptions}, false, true},
+		{decoyDrop{kind: dropOptions}, true, false},
+	} {
+		conn := &decoyConn{opt: &decoyOption{drop: c.drop}, ipv6: c.ipv6}
+		if got, ok := conn.pickDrop(); got != c.drop || ok != c.ok {
+			t.Errorf("fixed %v, IPv6 %v: got %v, %v", c.drop, c.ipv6, got, ok)
 		}
 	}
 }
 
-func TestMD5Sig(t *testing.T) {
-	s := md5Sig(net.IP{10, 1, 2, 3}, []byte("k"))
-	a := (*[128]byte)(unsafe.Pointer(&s.Addr))
-	if *(*uint16)(unsafe.Pointer(&a[0])) != unix.AF_INET || string(a[4:8]) != "\x0a\x01\x02\x03" || s.Keylen != 1 || s.Key[0] != 'k' {
-		t.Fatalf("IPv4: %+v", s)
-	}
-	ip := net.ParseIP("2001:db8::1")
-	s = md5Sig(ip, nil)
-	a = (*[128]byte)(unsafe.Pointer(&s.Addr))
-	if *(*uint16)(unsafe.Pointer(&a[0])) != unix.AF_INET6 || !net.IP(a[8:24]).Equal(ip) || s.Keylen != 0 {
-		t.Fatalf("IPv6: %+v", s)
-	}
-}
-
-func TestWmemAlloc(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-	conn, err := net.Dial("tcp", ln.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	raw, _ := conn.(*net.TCPConn).SyscallConn()
-	if v := wmemAlloc(raw); v < 0 {
-		t.Fatal("SO_MEMINFO is not readable")
-	}
-}
-
-func decoyLoopback(t *testing.T) {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-	got := make(chan []byte, 1)
-	go func() {
-		c, err := ln.Accept()
-		if err != nil {
-			return
-		}
-		defer c.Close()
-		b := make([]byte, 5)
-		_, _ = io.ReadFull(c, b)
-		got <- b
-	}()
-	conn, err := net.Dial("tcp", ln.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	raw, _ := conn.(*net.TCPConn).SyscallConn()
-	if _, err := conn.Write([]byte("x")); err != nil {
-		t.Fatal(err)
-	}
-	if err := decoySend(raw, nil, []byte("real"), []byte("fake"), decoyDrop{kind: dropTTL, ttl: 64}, false); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case b := <-got:
-		if string(b[1:]) != "real" && string(b[1:]) != "fake" {
-			t.Fatalf("got %q", b)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("nothing received")
-	}
-}
-
-func TestDecoySendMemfd(t *testing.T) {
-	decoyNoMemfd.Store(false)
-	b, err := newDecoyBuffer([]byte("fake"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if b.memfd < 0 {
-		t.Fatal("memfd_create works here, the memfd path must be used")
-	}
-	b.close()
-	decoyLoopback(t)
-}
-
-func TestDecoySendFallsBackToVmsplice(t *testing.T) {
+func TestDecoySend(t *testing.T) {
 	defer func(f func(string, int) (int, error)) { decoyMemfdCreate = f; decoyNoMemfd.Store(false) }(decoyMemfdCreate)
-	for _, e := range []error{unix.EPERM, unix.ENOSYS} {
+	for _, memfdErr := range []error{nil, unix.EPERM, unix.ENOSYS} {
 		decoyNoMemfd.Store(false)
-		decoyMemfdCreate = func(string, int) (int, error) { return -1, e }
+		decoyMemfdCreate = unix.MemfdCreate
+		if memfdErr != nil {
+			decoyMemfdCreate = func(string, int) (int, error) { return -1, memfdErr }
+		}
 		b, err := newDecoyBuffer([]byte("fake"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if b.memfd >= 0 || b.pipe[0] < 0 || string(b.mem) != "fake" {
-			t.Fatalf("%v: want the vmsplice buffer, got memfd %d pipe %v", e, b.memfd, b.pipe)
+		if (b.memfd >= 0) != (memfdErr == nil) || memfdErr != nil && b.pipe[0] < 0 || string(b.mem) != "fake" || decoyNoMemfd.Load() != (memfdErr != nil) {
+			t.Fatalf("memfd_create error %v: memfd %d, pipe %v, remembered %v", memfdErr, b.memfd, b.pipe, decoyNoMemfd.Load())
 		}
 		b.close()
-		if !decoyNoMemfd.Load() {
-			t.Fatalf("%v: a failed memfd_create must be remembered", e)
+
+		ln, conn, raw := loopbackConn(t, &net.Dialer{})
+		s := accept(t, ln)
+		if wmemAlloc(raw) < 0 {
+			t.Fatal("SO_MEMINFO is not readable")
 		}
-		decoyLoopback(t)
+		ttlBefore, _ := ttlOf(raw)
+		if _, err := conn.Write([]byte("x")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := decoySend(raw, nil, []byte("real"), []byte("fake"), ttlDrop(64), false); err != nil {
+			t.Fatal(err)
+		}
+		got := make([]byte, 5)
+		_ = s.SetReadDeadline(time.Now().Add(3 * time.Second))
+		if _, err := io.ReadFull(s, got); err != nil || string(got[1:]) != "real" && string(got[1:]) != "fake" {
+			t.Fatalf("memfd_create error %v: server got %q, %v", memfdErr, got, err)
+		}
+		if ttl, _ := ttlOf(raw); ttl != ttlBefore {
+			t.Fatalf("TTL %d after the decoy, %d before", ttl, ttlBefore)
+		}
 	}
 }
 
-func TestDecoyRefusesTcpFastOpen(t *testing.T) {
+func ttlOf(raw syscall.RawConn) (ttl int, err error) {
+	_ = raw.Control(func(fd uintptr) { ttl, err = unix.GetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_TTL) })
+	return ttl, err
+}
+
+func TestNewConnRefuses(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer ln.Close()
-	d := net.Dialer{Control: func(_, _ string, c syscall.RawConn) error {
+	fastOpen, err := (&net.Dialer{Control: func(_, _ string, c syscall.RawConn) error {
 		return c.Control(func(fd uintptr) { _ = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_FASTOPEN_CONNECT, 1) })
-	}}
-	conn, err := d.Dial("tcp", ln.Addr().String())
+	}}).Dial("tcp", ln.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
-	if _, err := newDecoyConn(conn, &decoyOption{decoy: "example.com", mode: dropTTL, ttl: 5}); err == nil {
-		t.Fatal("decoy with tcpFastOpen must be refused")
+	defer fastOpen.Close()
+	plain, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
 	}
-}
-
-func TestDecoyMustBeTheLastMask(t *testing.T) {
-	a, b := net.Pipe()
-	defer a.Close()
-	defer b.Close()
-	if _, err := newDecoyConn(a, &decoyOption{decoy: "example.com"}); err == nil {
-		t.Fatal("a connection without a socket must be refused")
-	}
-}
-
-func TestDecoyRetransmitsRealBytes(t *testing.T) {
-	if os.Getenv("XRAY_DECOY_DROP_TTL") != "2" {
-		t.Skip("needs a rule dropping TTL 2 packets arriving on lo")
-	}
-	for _, noMemfd := range []bool{false, true} {
-		decoyNoMemfd.Store(noMemfd)
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
+	defer plain.Close()
+	pipe, other := net.Pipe()
+	defer pipe.Close()
+	defer other.Close()
+	embed, _ := Parse("embed.example.com")
+	for _, c := range []struct {
+		name string
+		conn net.Conn
+		opt  *decoyOption
+	}{
+		{"tcpFastOpen", fastOpen, &decoyOption{decoy: "example.com", drop: ttlDrop(5)}},
+		{"no socket below", pipe, &decoyOption{decoy: "example.com"}},
+		{"embed", plain, embed},
+	} {
+		if _, err := NewConn(context.Background(), c.conn, c.opt, nil); err == nil {
+			t.Errorf("%s must be refused", c.name)
 		}
-		got := make(chan string, 1)
-		go func() {
-			c, err := ln.Accept()
-			if err != nil {
-				return
+	}
+}
+
+func TestSpoofSendsUnchanged(t *testing.T) {
+	saved := drops
+	defer func() { drops = saved }()
+	setFails := func(int, decoyDrop, net.IP, bool) (func(int) error, error) {
+		return func(int) error { return nil }, unix.EPERM
+	}
+	h := hello(t, "real.example.org")
+	md5 := decoyDrop{kind: dropMD5}
+	for _, c := range []struct {
+		name   string
+		opt    decoyOption
+		data   []byte
+		failed bool
+	}{
+		{"drop setup fails", decoyOption{decoy: "a.com", drop: md5}, h, false},
+		{"strict, drop setup fails", decoyOption{decoy: "a.com", drop: md5, strict: true}, h, true},
+		{"no server name", decoyOption{decoy: "a.com", drop: md5}, []byte("GET / HTTP/1.1\r\n\r\n"), false},
+	} {
+		drops[dropMD5].usable = func(bool) bool { return true }
+		drops[dropMD5].set = setFails
+		ln, conn, _ := loopbackConn(t, &net.Dialer{})
+		s := accept(t, ln)
+		n, err := testConn(t, conn, &c.opt).Write(c.data)
+		if c.failed {
+			if err == nil {
+				t.Errorf("%s: a decoy that can't be sent must close the connection", c.name)
 			}
-			defer c.Close()
-			b := make([]byte, 9)
-			_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
-			n, _ := io.ReadFull(c, b)
-			got <- string(b[:n])
-		}()
-		conn, err := net.Dial("tcp", ln.Addr().String())
-		if err != nil {
-			t.Fatal(err)
+			continue
 		}
-		raw, _ := conn.(*net.TCPConn).SyscallConn()
-		before := tcpInfo(raw)
-		if err := decoySend(raw, nil, []byte("REAL-SNI!"), []byte("decoy-sni"), decoyDrop{kind: dropTTL, ttl: 2}, false); err != nil {
-			t.Fatal(err)
+		got := make([]byte, len(c.data))
+		_ = s.SetReadDeadline(time.Now().Add(3 * time.Second))
+		if _, rerr := io.ReadFull(s, got); n != len(c.data) || err != nil || rerr != nil || string(got) != string(c.data) {
+			t.Errorf("%s: wrote %d of %d (%v), the server read %v", c.name, n, len(c.data), err, rerr)
 		}
-		if b := <-got; b != "REAL-SNI!" {
-			t.Fatalf("vmsplice %v: server got %q", noMemfd, b)
-		}
-		if after := tcpInfo(raw); after == nil || !(after.Total_retrans > before.Total_retrans || after.Bytes_retrans > before.Bytes_retrans) {
-			t.Fatalf("vmsplice %v: the real bytes arrived without a retransmission, the decoy was not dropped: %+v %+v", noMemfd, before, after)
-		}
-		conn.Close()
-		ln.Close()
 	}
-	decoyNoMemfd.Store(false)
+}
+
+func TestRestoreFailureClosesTheConnection(t *testing.T) {
+	saved := drops
+	defer func() { drops = saved }()
+	drops[dropMD5].usable = func(bool) bool { return true }
+	drops[dropMD5].set = func(int, decoyDrop, net.IP, bool) (func(int) error, error) {
+		return func(int) error { return unix.EPERM }, nil
+	}
+	ln, conn, _ := loopbackConn(t, &net.Dialer{})
+	accept(t, ln)
+	c := testConn(t, conn, &decoyOption{decoy: "a.com", drop: decoyDrop{kind: dropMD5}})
+	if _, err := c.Write(hello(t, "real.example.org")); err == nil {
+		t.Fatal("a socket left with the decoy's drop must not be used")
+	}
+	if _, err := conn.Write([]byte("x")); err == nil {
+		t.Fatal("the connection is still open")
+	}
 }

@@ -58,11 +58,23 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
 	// itself, since every dial of the outbound shares it.
 	var dialOpts *dialModeOptions
 	if dialMode := sockopt.GetDialMode(); dialMode != "" {
-		opts, err := cachedDialMode(dialMode)
+		opts, err := parseDialMode(dialMode)
 		if err != nil {
 			return nil, err
 		}
 		dialOpts = opts
+	}
+
+	if dialOpts != nil && dialOpts.fakeSni != nil && dialOpts.fakeSni.DNS() && dest.Network == net.Network_TCP {
+		name := dialOpts.fakeSni.EmbedName()
+		if ip, err := decoyAddress(ctx, name, dest.Address); err == nil {
+			errors.LogInfo(ctx, "Decoy222 dns: dialing ", ip, ", an address of ", name, ", in place of ", dest.Address)
+			dest.Address = net.IPAddress(ip)
+		} else if dialOpts.fakeSni.Strict() {
+			return nil, errors.New("Decoy222 dns: no address for ", name).Base(err)
+		} else {
+			errors.LogWarning(ctx, "Decoy222 dns: no address for ", name, ", dialing ", dest.Address, ": ", err)
+		}
 	}
 
 	conn, err := d.DialInitial(ctx, src, dest, sockopt)
@@ -70,29 +82,27 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
 		return conn, err
 	}
 
-	if dialOpts != nil && dialOpts.fakeSni != nil && dest.Network != net.Network_TCP {
-		decoyUDPWarning.Do(func() {
-			errors.LogWarning(ctx, `dialMode "Decoy222" acts on TCP only: UDP and QUIC connections (h3, Hysteria) are sent as they are`)
-		})
-	}
-	if dialOpts != nil && dialOpts.fakeSni != nil && dest.Network == net.Network_TCP && dialOpts.fakeSni.Embedded() {
-		embedded, err := newEmbedConn(ctx, conn, dialOpts.fakeSni)
+	if dialOpts != nil && dialOpts.fakeSni != nil {
+		if dest.Network != net.Network_TCP {
+			decoyUDPWarning.Do(func() {
+				errors.LogWarning(ctx, `dialMode "Decoy222" acts on TCP only: UDP and QUIC connections (h3, Hysteria) are sent as they are`)
+			})
+			return conn, nil
+		}
+		var wrapped net.Conn
+		if dialOpts.fakeSni.Embedded() {
+			wrapped, err = newEmbedConn(ctx, conn, dialOpts.fakeSni)
+		} else {
+			ControllersLock.Lock()
+			controllers := slices.Clone(Controllers)
+			ControllersLock.Unlock()
+			wrapped, err = decoy.NewConn(ctx, conn, dialOpts.fakeSni, controllers)
+		}
 		if err != nil {
 			conn.Close()
 			return nil, err
 		}
-		return embedded, nil
-	}
-	if dialOpts != nil && dialOpts.fakeSni != nil && dest.Network == net.Network_TCP {
-		ControllersLock.Lock()
-		controllers := slices.Clone(Controllers)
-		ControllersLock.Unlock()
-		decoyConn, err := decoy.NewConn(ctx, conn, dialOpts.fakeSni, controllers)
-		if err != nil {
-			conn.Close()
-			return nil, err
-		}
-		return decoyConn, nil
+		return wrapped, nil
 	}
 
 	// Apply the oob and ttl options for the connection's remote IP family to its first

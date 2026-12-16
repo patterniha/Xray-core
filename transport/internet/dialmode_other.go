@@ -11,7 +11,7 @@ import (
 )
 
 func newEmbedConn(context.Context, net.Conn, *decoy.Option) (net.Conn, error) {
-	return nil, errors.New("Decoy222 embed needs a socket")
+	return nil, errors.New("Decoy222 embed: not supported on this OS")
 }
 
 // newDialModeConn is a no-op where the raw socket is unavailable: the "oob" and "ttl"

@@ -1,3 +1,8 @@
+//go:build unix || windows
+
 package internet
 
-var NewEmbedConn = newEmbedConn
+var (
+	NewEmbedConn = newEmbedConn
+	GetSocketTTL = getSocketTTL
+)

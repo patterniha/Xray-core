@@ -2,7 +2,6 @@ package decoy
 
 import (
 	"context"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -12,8 +11,7 @@ import (
 )
 
 const (
-	ttlLifetime = 6 * time.Hour
-
+	ttlLifetime  = 6 * time.Hour
 	ttlRetry     = 30 * time.Second
 	ttlNearest   = 4
 	ttlMargin    = 2
@@ -22,43 +20,12 @@ const (
 	ttlWait      = 4 * time.Second
 )
 
-type decoyDrop struct {
-	kind dropMode
-	ttl  int
-}
-
-func (d decoyDrop) String() string {
-	switch d.kind {
-	case dropTTL:
-		return "TTL " + strconv.Itoa(d.ttl)
-	case dropOptions:
-		return "IP options"
-	case dropMD5:
-		return "TCP MD5"
-	}
-	return "nothing"
-}
-
-func (d decoyDrop) usable(ipv6 bool) bool {
-	switch d.kind {
-	case dropTTL:
-		return d.ttl > 0
-	case dropOptions:
-		return !ipv6
-	case dropMD5:
-		return true
-	}
-	return false
-}
-
 type ttlEntry struct {
 	hop, margin, fails int
-
-	guessed bool
-
-	optionsBad bool
-	at, until  time.Time
-	busy       chan struct{}
+	guessed            bool
+	bad                [dropKinds]bool
+	at, until          time.Time
+	busy               chan struct{}
 }
 
 func (e *ttlEntry) ttl() int {
@@ -69,9 +36,8 @@ func (e *ttlEntry) ttl() int {
 }
 
 type ttlCache struct {
-	mu sync.Mutex
-	m  map[string]*ttlEntry
-
+	mu   sync.Mutex
+	m    map[string]*ttlEntry
 	nets map[string]netHop
 	now  func() time.Time
 	wait time.Duration
@@ -128,26 +94,20 @@ func (c *ttlCache) decoyTTL(key string, measure func() int) int {
 		defer c.mu.Unlock()
 		return e.ttl()
 	}
-	margin, optionsBad := ttlMargin, false
+	margin, bad := ttlMargin, [dropKinds]bool{}
 	if e != nil {
-
-		margin, optionsBad = e.margin, e.optionsBad
+		margin, bad = e.margin, e.bad
 	}
-	for k, o := range c.m {
-		if o.busy == nil && now.Sub(o.at) > 2*ttlLifetime {
-			delete(c.m, k)
-		}
-	}
+	c.prune(now)
 	network := netOf(key)
-
-	if h, ok := c.nets[network]; ok && e == nil && now.Sub(h.at) <= ttlLifetime {
+	if h, ok := c.nets[network]; ok && e == nil {
 		e = &ttlEntry{hop: h.hop, margin: ttlMargin, guessed: true, at: now, until: now.Add(ttlLifetime)}
 		c.m[key] = e
 		c.mu.Unlock()
-		errors.LogInfo(context.Background(), "Decoy222: server hop ", h.hop, " for ", key, ", taken from ", network)
+		errors.LogDebug(context.Background(), "Decoy222: hop ", h.hop, " for ", key[strings.Index(key, ">")+1:], " taken from a neighbour")
 		return e.ttl()
 	}
-	e = &ttlEntry{margin: margin, optionsBad: optionsBad, busy: make(chan struct{})}
+	e = &ttlEntry{margin: margin, bad: bad, busy: make(chan struct{})}
 	c.m[key] = e
 	c.mu.Unlock()
 	hop := measure()
@@ -157,10 +117,8 @@ func (c *ttlCache) decoyTTL(key string, measure func() int) int {
 	e.until = e.at.Add(ttlLifetime)
 	switch {
 	case hop < 0:
-
 		e.until = e.at
 	case hop == 0:
-
 		e.until = e.at.Add(ttlRetry)
 	}
 	if hop > 0 && network != "" {
@@ -171,6 +129,19 @@ func (c *ttlCache) decoyTTL(key string, measure func() int) int {
 	return e.ttl()
 }
 
+func (c *ttlCache) prune(now time.Time) {
+	for k, e := range c.m {
+		if e.busy == nil && now.Sub(e.at) > 2*ttlLifetime {
+			delete(c.m, k)
+		}
+	}
+	for k, h := range c.nets {
+		if now.Sub(h.at) > ttlLifetime {
+			delete(c.nets, k)
+		}
+	}
+}
+
 func (c *ttlCache) settled(key string) *ttlEntry {
 	if e := c.m[key]; e != nil && e.busy == nil {
 		return e
@@ -178,12 +149,24 @@ func (c *ttlCache) settled(key string) *ttlEntry {
 	return nil
 }
 
-func (c *ttlCache) reached(key string, used int) {
+func (c *ttlCache) reached(key string, d decoyDrop) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if e := c.settled(key); e != nil && e.ttl() > 0 {
-		e.margin = max(e.margin, min(e.hop-used+1, ttlMaxMargin, e.hop-1))
+	e := c.settled(key)
+	switch {
+	case e == nil:
+	case d.kind != dropTTL:
+		e.bad[d.kind] = true
+	case e.ttl() > 0:
+		e.margin = max(e.margin, min(e.hop-d.ttl+1, ttlMaxMargin, e.hop-1))
 	}
+}
+
+func (c *ttlCache) works(key string, kind dropMode) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e := c.m[key]
+	return e == nil || !e.bad[kind]
 }
 
 func (c *ttlCache) failed(key string, used int) {
@@ -194,28 +177,12 @@ func (c *ttlCache) failed(key string, used int) {
 		if e.fails >= ttlFailLimit {
 			e.fails, e.margin = 0, max(e.margin-1, ttlMargin)
 			if retry := e.at.Add(ttlRetry); e.guessed {
-
 				e.until = time.Time{}
 			} else if retry.Before(e.until) {
 				e.until = retry
 			}
 		}
 	}
-}
-
-func (c *ttlCache) optionsReached(key string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if e := c.settled(key); e != nil {
-		e.optionsBad = true
-	}
-}
-
-func (c *ttlCache) optionsWork(key string) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	e := c.m[key]
-	return e == nil || !e.optionsBad
 }
 
 func (c *ttlCache) worked(key string) {

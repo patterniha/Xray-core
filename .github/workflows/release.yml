@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "version, for example 26.12.15-embed.1"
+        description: "version:"
         required: true
 
 jobs:
@@ -87,6 +87,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ inputs.version }}
         run: |
+          VERSION=${VERSION#v}
           echo "$VERSION" | grep -Eq '^[0-9A-Za-z][0-9A-Za-z._-]*$' || { echo "bad version: $VERSION"; exit 1; }
           cd dist
           for d in Xray-*; do

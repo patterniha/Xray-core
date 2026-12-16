@@ -4,13 +4,14 @@ package decoy
 
 import (
 	"bufio"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/json"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"math/big"
@@ -207,7 +208,10 @@ func TestDecoyLab(t *testing.T) {
 	}
 	drain()
 
-	sni := `"sni":"` + labAllowed + `"`
+	hexHello, err := freshHello(labAllowed)
+	if err != nil {
+		t.Fatal(err)
+	}
 	type scenario struct {
 		mode, addr, noMemfd string
 		conns               int
@@ -215,29 +219,22 @@ func TestDecoyLab(t *testing.T) {
 	}
 	var scenarios []scenario
 	for _, noMemfd := range []string{"0", "1"} {
-		for _, mode := range []string{
-			`{"method":0,` + sni + `,"drop":1,"ttl":2}`,
-			`{"method":1,` + sni + `,"drop":1,"ttl":2}`,
-			`{"method":2,` + sni + `,"drop":1,"ttl":2}`,
-			`{"method":3,` + sni + `,"drop":1,"ttl":2}`,
-			`{"method":0,` + sni + `,"drop":2}`,
-			`{"method":0,` + sni + `,"drop":3}`,
-		} {
-			scenarios = append(scenarios, scenario{mode: mode, addr: labServer, noMemfd: noMemfd, conns: 1})
+		for _, mode := range []string{"swap.2.", "hello.2.", "get.2.", "swap.ipopt.", "swap.md5."} {
+			scenarios = append(scenarios, scenario{mode: mode + labAllowed, addr: labServer, noMemfd: noMemfd, conns: 1})
 		}
 	}
 	scenarios = append(scenarios,
-		scenario{mode: `{` + sni + `}`, addr: labServer, conns: 6},
-		scenario{mode: `{"method":3,` + sni + `,"noop_fallback":true}`, addr: labServer, conns: 3},
-		scenario{mode: `{"method":4,` + sni + `,"drop":1,"ttl":2}`, addr: labServer, conns: 2},
-		scenario{mode: `{"method":0,` + sni + `,"drop":1,"ttl":2}`, addr: labServer6, conns: 1},
-		scenario{mode: `{"method":1,` + sni + `,"drop":3}`, addr: labServer6, conns: 1},
-		scenario{mode: `{` + sni + `}`, addr: labServer6, conns: 6},
+		scenario{mode: "swap." + labAllowed, addr: labServer, conns: 6},
+		scenario{mode: "hello." + labAllowed, addr: labServer, conns: 3},
+		scenario{mode: "hex.2." + hex.EncodeToString(hexHello), addr: labServer, conns: 2},
+		scenario{mode: "swap.2." + labAllowed, addr: labServer6, conns: 1},
+		scenario{mode: "hello.md5." + labAllowed, addr: labServer6, conns: 1},
+		scenario{mode: "swap." + labAllowed, addr: labServer6, conns: 6},
 	)
 	tbf := []string{"tc", "qdisc", "add", "dev", labPrefix + "c1", "root", "tbf", "rate", "200kbit", "burst", "1600", "latency", "2s"}
 	untbf := []string{"tc", "qdisc", "del", "dev", labPrefix + "c1", "root"}
-	for _, mode := range []string{`{"method":0,` + sni + `,"drop":1,"ttl":2}`, `{"method":0,` + sni + `,"drop":3}`, `{` + sni + `}`} {
-		scenarios = append(scenarios, scenario{mode: mode, addr: labServer, conns: 3, setup: tbf, undo: untbf})
+	for _, mode := range []string{"swap.2.", "swap.md5.", "swap."} {
+		scenarios = append(scenarios, scenario{mode: mode + labAllowed, addr: labServer, conns: 3, setup: tbf, undo: untbf})
 	}
 
 	for _, sc := range scenarios {
@@ -262,14 +259,8 @@ func TestDecoyLab(t *testing.T) {
 		if want := fmt.Sprint("vmsplice ", sc.noMemfd == "1"); !strings.Contains(b, want) {
 			t.Fatalf("%s: want %q in\n%s", name, want, b)
 		}
-
-		if !strings.Contains(sc.mode, "drop") {
-			if !strings.Contains(b, "server hop 4 ") || !strings.Contains(b, "sent with TTL 2") {
-				t.Fatalf("%s: want the measured hop 4 and TTL 2 in\n%s", name, b)
-			}
-			_, hop, _ := strings.Cut(b, "Decoy222: server hop")
-			hop, _, _ = strings.Cut(hop, "\n")
-			t.Log(name, ": server hop", hop)
+		if o, _ := Parse(sc.mode); o.Drop() == "auto" && !strings.Contains(b, " with ttl 2") {
+			t.Fatalf("%s: want the measured hop 4 to give ttl 2 in\n%s", name, b)
 		}
 		expectSNI(labBlocked, sc.conns)
 		if seen := labAllowedSeen(t) - before; seen < sc.conns {
@@ -278,7 +269,7 @@ func TestDecoyLab(t *testing.T) {
 		drain()
 	}
 
-	b, _ := client(`{"method":0,`+sni+`,"drop":1,"ttl":10}`, labServer, "0", 1)
+	b, _ := client("hello.10."+labAllowed, labServer, "0", 1)
 	expectSNI(labAllowed, 1)
 	if !strings.Contains(b, "reached") {
 		t.Fatalf("a decoy with a TTL past the server must be reported as reached:\n%s", b)
@@ -340,21 +331,6 @@ func labClient(t *testing.T, dialMode string) {
 	if os.Getenv("XRAY_DECOY_LAB_NOMEMFD") == "1" {
 		decoyMemfdCreate = func(string, int) (int, error) { return -1, unix.EPERM }
 	}
-
-	var mode struct {
-		Method, Drop, TTL int
-		SNI               string
-		NoopFallback      bool `json:"noop_fallback"`
-	}
-	if dialMode != "" {
-		if err := json.Unmarshal([]byte(dialMode), &mode); err != nil {
-			t.Fatal(err)
-		}
-	}
-	opt := &decoyOption{method: decoyMethod(mode.Method), decoy: mode.SNI, mode: dropMode(mode.Drop), ttl: mode.TTL, noopFallback: mode.NoopFallback}
-	if opt.method == decoyHex {
-		opt.raw, _ = freshHello(mode.SNI)
-	}
 	conns, _ := strconv.Atoi(os.Getenv("XRAY_DECOY_LAB_CONNS"))
 	for i := 0; i < max(conns, 1); i++ {
 		conn, err := gonet.Dial("tcp", gonet.JoinHostPort(os.Getenv("XRAY_DECOY_LAB_ADDR"), "443"))
@@ -362,13 +338,18 @@ func labClient(t *testing.T, dialMode string) {
 			t.Fatal(err)
 		}
 		if dialMode != "" {
-			if conn, err = newDecoyConn(conn, opt); err != nil {
+			opt, ok := Parse(dialMode)
+			if !ok {
+				t.Fatalf("bad dialMode %q", dialMode)
+			}
+			if conn, err = NewConn(context.Background(), conn, opt, nil); err != nil {
 				t.Fatal(err)
 			}
 		}
 		c := tls.Client(conn, &tls.Config{ServerName: labBlocked, InsecureSkipVerify: true})
 		_ = c.SetDeadline(time.Now().Add(5 * time.Second))
 		if err := c.Handshake(); err != nil {
+			time.Sleep(200 * time.Millisecond) // the log is written by another goroutine
 			t.Fatal(err)
 		}
 		line, err := bufio.NewReader(c).ReadString('\n')

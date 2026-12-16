@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"expvar"
 	"io"
 	gonet "net"
@@ -15,20 +16,39 @@ import (
 	"sync"
 	"syscall"
 	"time"
-
-	"github.com/xtls/xray-core/common/errors"
 )
 
 type decoyMethod int
 
 const (
-	decoySNI decoyMethod = iota
-	decoyName
-	decoyRecord
-	decoyHello
+	decoyHello decoyMethod = iota
+	decoySwap
 	decoyHex
+	decoyGet
+	decoyPost
 	decoyEmbed
 )
+
+var methods = [...]struct {
+	word, old string
+	plan      func(data []byte, start, end int, o *decoyOption) decoyPlan
+}{
+	decoyHello: {"hello", "clienthello", helloPlan},
+	decoySwap:  {"swap", "fullhello", swapPlan},
+	decoyHex:   {"hex", "", hexPlan},
+	decoyGet:   {"get", "", requestPlan},
+	decoyPost:  {"post", "", requestPlan},
+	decoyEmbed: {"embed", "", nil},
+}
+
+func methodByWord(word string) (decoyMethod, bool) {
+	for m, def := range methods {
+		if word != "" && (word == def.word || word == def.old) {
+			return decoyMethod(m), true
+		}
+	}
+	return 0, false
+}
 
 type dropMode int
 
@@ -37,87 +57,132 @@ const (
 	dropTTL
 	dropOptions
 	dropMD5
+	dropKinds
 )
 
-type decoyOption struct {
-	method       decoyMethod
-	decoy        string
-	raw          []byte
-	fresh        [][2]int
-	mode         dropMode
-	ttl          int
-	noopFallback bool
-	strict       bool
+var dropWords = [dropKinds]string{dropAuto: "auto", dropOptions: "ipopt", dropMD5: "md5"}
 
-	controllers []Controller
-	ctx         context.Context
-	hello       func(name string, below int) []byte
+type decoyDrop struct {
+	kind dropMode
+	ttl  int
 }
+
+func (d decoyDrop) String() string {
+	if d.kind == dropTTL {
+		return "ttl " + strconv.Itoa(d.ttl)
+	}
+	return dropWords[d.kind]
+}
+
+func parseDrop(word string) (decoyDrop, bool) {
+	for kind, w := range dropWords {
+		if w != "" && w == word {
+			return decoyDrop{kind: dropMode(kind)}, true
+		}
+	}
+	ttl, err := strconv.Atoi(word)
+	if err != nil {
+		return decoyDrop{}, false
+	}
+	return decoyDrop{kind: dropTTL, ttl: ttl}, true
+}
+
+type decoyOption struct {
+	method decoyMethod
+	drop   decoyDrop
+	strict bool
+	decoy  string
+	raw    []byte
+	fresh  [][2]int
+	hello  func(name string, below int) []byte
+	dns    bool
+}
+
+type Option = decoyOption
+
+type Controller = func(network, address string, c syscall.RawConn) error
 
 var counts = expvar.NewMap("decoy222")
 
 func Count(what string) { counts.Add(what, 1) }
 
-type Controller = func(network, address string, c syscall.RawConn) error
-
-type Option = decoyOption
-
-var (
-	methodNames = map[string]decoyMethod{"clienthello": decoyHello, "hellostart": decoySNI, "fullhello": decoyRecord, "hostname": decoyName, "hex": decoyHex, "embed": decoyEmbed}
-	dropNames   = map[string]dropMode{"auto": dropAuto, "auto-ipopt": dropAuto, "ipopt": dropOptions, "md5": dropMD5}
-)
-
 func Parse(spec string) (*Option, bool) {
-	o := &Option{method: decoyHello}
+	o := &Option{}
 	word, rest, _ := strings.Cut(spec, ".")
 	if word == "strict" {
 		o.strict = true
 		word, rest, _ = strings.Cut(rest, ".")
 	}
-	if m, ok := methodNames[word]; ok {
+	if word == "dns" && strings.Contains(rest, ".") {
+		o.dns = true
+		word, rest, _ = strings.Cut(rest, ".")
+	}
+	if (word == "hellostart" || word == "hostname") && strings.Contains(rest, ".") {
+		return nil, false
+	}
+	if m, ok := methodByWord(word); ok && (m == decoyHex || strings.Contains(rest, ".")) {
 		o.method = m
 		word, rest, _ = strings.Cut(rest, ".")
 	}
-	if mode, ok := dropNames[word]; ok {
-		o.mode, o.noopFallback = mode, word == "auto-ipopt"
-	} else if ttl, err := strconv.Atoi(word); err == nil && ttl >= 1 && ttl <= 255 && strconv.Itoa(ttl) == word {
-		o.mode, o.ttl = dropTTL, ttl
-	} else {
-		return nil, false
+	name, explicitDrop := word, false
+	if rest != "" {
+		name = word + "." + rest
+		if word == "auto-ipopt" {
+			return nil, false
+		}
+		if d, ok := parseDrop(word); ok {
+			if d.kind == dropTTL && (d.ttl < 1 || d.ttl > 255 || strconv.Itoa(d.ttl) != word) {
+				return nil, false
+			}
+			o.drop, name, explicitDrop = d, rest, true
+		}
 	}
-	if o.method == decoyEmbed && (o.mode == dropOptions || o.mode == dropMD5 || o.noopFallback) {
+	if o.method == decoyEmbed && o.drop.kind != dropAuto && o.drop.kind != dropTTL {
 		return nil, false
 	}
 	if o.method == decoyHex {
-		raw, err := hex.DecodeString(rest)
+		if o.dns {
+			return nil, false
+		}
+		raw, err := hex.DecodeString(strings.TrimPrefix(name, "0x"))
 		o.raw, o.fresh = raw, freshSpans(raw)
 		return o, err == nil && len(raw) > tlsRecordHeader
 	}
-
-	if o.decoy = strings.ToLower(rest); !ValidName(rest) {
+	if !ValidName(name) || !explicitDrop && !strings.Contains(name, ".") {
 		return nil, false
 	}
+	o.decoy = strings.ToLower(name)
 	return o, true
 }
 
 func NewConn(ctx context.Context, conn gonet.Conn, opt *Option, controllers []Controller) (gonet.Conn, error) {
+	if opt.method == decoyEmbed {
+		return nil, errors.New("Decoy222: embed is not a kernel decoy")
+	}
 	o := *opt
-	o.controllers, o.ctx = controllers, ctx
-	return newDecoyConn(conn, &o)
+	return newDecoyConn(ctx, conn, &o, controllers)
 }
 
 func (o *Option) Embedded() bool { return o.method == decoyEmbed }
 
 func (o *Option) Strict() bool { return o.strict }
 
+func (o *Option) DNS() bool { return o.dns }
+
+func (o *Option) Method() string { return methods[o.method].word }
+
+func (o *Option) Drop() string { return o.drop.String() }
+
 func (o *Option) EmbedTTL() int {
-	if o.mode == dropTTL {
-		return o.ttl
+	if o.drop.kind == dropTTL {
+		return o.drop.ttl
 	}
 	return 1
 }
 
 func (o *Option) EmbedName() string { return o.decoy }
+
+func AutoTTL(hop int) int { return (&ttlEntry{hop: hop, margin: ttlMargin}).ttl() }
 
 func SplitName(hello []byte) []byte {
 	start, end, ok := sniSpan(hello)
@@ -146,7 +211,93 @@ func ValidName(name string) bool {
 
 type decoyPlan struct {
 	pre, real, decoy, tail []byte
-	how                    string
+	how, why               string
+}
+
+func buildDecoyPlan(data []byte, o *decoyOption) (decoyPlan, bool) {
+	start, end, ok := sniSpan(data)
+	if !ok {
+		return decoyPlan{why: "the write is no whole ClientHello with a server name (a mask above split or prefixed it?)"}, false
+	}
+	p := methods[o.method].plan(data, start, end, o)
+	return p, len(p.real) > 0
+}
+
+func fellBack(p decoyPlan, why string) decoyPlan {
+	if p.why != "" {
+		why += "; " + p.why
+	}
+	p.why = why
+	return p
+}
+
+func swapPlan(data []byte, start, end int, o *decoyOption) decoyPlan {
+	head, err := fakeSNIDecoy(data, start, end, o.decoy)
+	if err != nil {
+		return decoyPlan{why: "swap: " + err.Error()}
+	}
+	recEnd := tlsRecordEnd(data)
+	if len(data) < recEnd || recEnd < tlsHelloEnd(data) {
+		return decoyPlan{why: "swap: the ClientHello is not one whole record"}
+	}
+	cut, last := end+bytesAfterName, recEnd-tlsRecordHeader
+	if cut >= last {
+		cut = (start + end) / 2
+	}
+	// the last few bytes go out as a record of their own after the decoy: some filters
+	// keep the first copy of a hello until bytes past it arrive, and put it back into a resend
+	framed := tlsRecordSplit(data, cut, last)
+	if framed == nil {
+		return decoyPlan{why: "swap: the ClientHello is too short to frame"}
+	}
+	whole := append(head, data[end:recEnd]...)
+	return decoyPlan{real: framed[:recEnd], decoy: whole, tail: framed[recEnd:], how: "swap"}
+}
+
+func helloPlan(data []byte, start, end int, o *decoyOption) decoyPlan {
+	var decoy, framed []byte
+	if o.hello != nil {
+		if decoy = o.hello(o.decoy, len(data)); decoy != nil {
+			framed = tlsRecordSplit(data, len(decoy))
+		}
+	}
+	if framed == nil {
+		var err error
+		if decoy, err = freshHello(o.decoy); err != nil {
+			return decoyPlan{why: "hello: no decoy ClientHello, " + err.Error()}
+		}
+		framed = tlsRecordSplit(data, len(decoy))
+	}
+	if framed == nil {
+		return fellBack(swapPlan(data, start, end, o), "hello: the ClientHello is not whole in the write, or not longer than the decoy")
+	}
+	return decoyPlan{real: framed[:len(decoy)], decoy: decoy, tail: framed[len(decoy):], how: "hello"}
+}
+
+func hexPlan(data []byte, _, _ int, o *decoyOption) decoyPlan {
+	framed := tlsRecordSplit(data, len(o.raw))
+	if framed == nil {
+		return decoyPlan{why: "the hex decoy is not shorter than the ClientHello"}
+	}
+	n := len(o.raw)
+	return decoyPlan{real: framed[:n], decoy: refreshed(o.raw, o.fresh), tail: framed[n:], how: "hex"}
+}
+
+const requestDecoyBytes = 1200
+
+func requestPlan(data []byte, _, _ int, o *decoyOption) decoyPlan {
+	verb, path, how := "GET", "/", "get"
+	if o.method == decoyPost {
+		verb, path, how = "POST", "/api", "post"
+	}
+	n := min(len(data)-1, requestDecoyBytes)
+	return decoyPlan{real: data[:n], decoy: requestDecoy(verb, path, o.decoy, n), tail: data[n:], how: how}
+}
+
+func requestDecoy(verb, path, name string, n int) []byte {
+	head := []byte(verb + " " + path + " HTTP/1.1\r\nHost: " + name + "\r\nX-Pad: ")
+	d := append(head, bytes.Repeat([]byte("a"), max(0, n-len(head)-4))...)
+	return append(d, "\r\n\r\n"...)[:n]
 }
 
 const (
@@ -171,6 +322,10 @@ func addU16(b []byte, at, delta int) { putU16(b, at, u16(b, at)+delta) }
 
 func tlsRecordEnd(b []byte) int { return tlsRecordHeader + u16(b, 3) }
 
+func tlsHelloEnd(b []byte) int {
+	return tlsRecordHeader + tlsHandshakeHeader + (int(b[6])<<16 | int(b[7])<<8 | int(b[8]))
+}
+
 func helloSessionID(b []byte) []byte {
 	if len(b) <= tlsSessionIDAt || b[0] != tlsHandshakeRecord {
 		return nil
@@ -180,10 +335,6 @@ func helloSessionID(b []byte) []byte {
 		return nil
 	}
 	return b[tlsSessionIDAt+1 : tlsSessionIDAt+1+n]
-}
-
-func tlsHelloEnd(b []byte) int {
-	return tlsRecordHeader + tlsHandshakeHeader + (int(b[6])<<16 | int(b[7])<<8 | int(b[8]))
 }
 
 func helloExtensions(b []byte) (int, int) {
@@ -205,21 +356,16 @@ func sniSpan(b []byte) (start, end int, ok bool) {
 	}
 	limit := min(len(b), tlsRecordEnd(b))
 	p, extEnd := helloExtensions(b)
-	if p+2 > limit {
-		return 0, 0, false
-	}
-	p += 2
-	for p+tlsExtensionHeader <= min(extEnd, limit) {
-		kind, size := u16(b, p), u16(b, p+2)
-		if kind == 0 {
-			start = p + sniNameAt
-			n := u16(b, p+sniNameLengthAt)
-			if n > 0 && start+n <= limit {
-				return start, start + n, true
-			}
-			return 0, 0, false
+	for p += 2; p+tlsExtensionHeader <= min(extEnd, limit); p += tlsExtensionHeader + u16(b, p+2) {
+		if u16(b, p) != 0 {
+			continue
 		}
-		p += tlsExtensionHeader + size
+		start = p + sniNameAt
+		n := u16(b, p+sniNameLengthAt)
+		if n > 0 && start+n <= limit {
+			return start, start + n, true
+		}
+		return 0, 0, false
 	}
 	return 0, 0, false
 }
@@ -243,6 +389,8 @@ func spareType(seen map[uint16]bool) []byte {
 	return nil
 }
 
+// fakeSNIDecoy keeps the length: a shorter name is padded with a spare extension, a longer
+// one takes its bytes from the session ID.
 func fakeSNIDecoy(hello []byte, start, end int, name string) (decoy []byte, err error) {
 	defer func() {
 		if recover() != nil {
@@ -269,7 +417,7 @@ func fakeSNIDecoy(hello []byte, start, end int, name string) (decoy []byte, err 
 		filler = append(append(spare, byte(body>>8), byte(body)), make([]byte, body)...)
 	}
 	if cut > sidLen {
-		return nil, errors.New("the session id is too short for the longer decoy name")
+		return nil, errors.New("the session ID is too short for the longer name")
 	}
 	d := append([]byte{}, hello[:start]...)
 	addU16(d, extLenAt, cut)
@@ -279,74 +427,7 @@ func fakeSNIDecoy(hello []byte, start, end int, name string) (decoy []byte, err 
 	d = append(append(d, white...), filler...)
 	d[tlsSessionIDAt] = byte(sidLen - cut)
 	from := tlsSessionIDAt + 1 + sidLen - cut
-	d = append(d[:from], d[from+cut:]...)
-	if len(d) != end {
-		return nil, errors.New("internal error: decoy length mismatch")
-	}
-	return d, nil
-}
-
-const letters = "abcdefghijklmnopqrstuvwxyz"
-
-func randomLetters(n int) []byte {
-	b := make([]byte, n)
-	_, _ = rand.Read(b)
-	for i := range b {
-		b[i] = letters[int(b[i])%len(letters)]
-	}
-	return b
-}
-
-func hostDecoy(n int, white string) []byte {
-	spare := n - len(white)
-	switch {
-	case spare == 0:
-		return []byte(white)
-	case spare >= 2 && spare <= 64:
-		return append(append(randomLetters(spare-1), '.'), white...)
-	case n >= 6:
-		return append(randomLabels(n-4), ".com"...)
-	default:
-		return randomLetters(n)
-	}
-}
-
-func randomLabels(n int) []byte {
-	b := randomLetters(n)
-	for i := 63; i < n; i += 64 {
-		b[min(i, n-2)] = '.'
-	}
-	return b
-}
-
-func growHello(hello []byte, at, n int) (grown []byte) {
-	defer func() {
-		if recover() != nil {
-			grown = nil
-		}
-	}()
-	if n < tlsExtensionHeader || hello[0] != tlsHandshakeRecord || len(hello) != tlsRecordEnd(hello) {
-		return nil
-	}
-	p, end := helloExtensions(hello)
-	seen, stopped := extensionTypes(hello, p, end)
-	if stopped != end || at < p+2 || at > end {
-		return nil
-	}
-	spare := spareType(seen)
-	if spare == nil {
-		return nil
-	}
-	g := append([]byte{}, hello[:at]...)
-	g = append(g, spare...)
-	g = append(g, byte((n-tlsExtensionHeader)>>8), byte(n-tlsExtensionHeader))
-	g = append(g, make([]byte, n-tlsExtensionHeader)...)
-	g = append(g, hello[at:]...)
-	putU16(g, 3, len(g)-tlsRecordHeader)
-	hs := len(g) - tlsRecordHeader - tlsHandshakeHeader
-	g[6], g[7], g[8] = byte(hs>>16), byte(hs>>8), byte(hs)
-	putU16(g, p, u16(hello, p)+n)
-	return g
+	return append(d[:from], d[from+cut:]...), nil
 }
 
 func tlsRecordSplit(data []byte, cuts ...int) []byte {
@@ -436,7 +517,6 @@ func freshSpans(h []byte) (spans [][2]int) {
 		if u16(h, q) != 51 {
 			continue
 		}
-
 		list := q + tlsExtensionHeader + 2
 		for k := list; k+4 <= list+u16(h, list-2); k += 4 + u16(h, k+2) {
 			add(k+4, k+4+u16(h, k+2))
@@ -466,80 +546,4 @@ func secondHelloAt(p []byte) int {
 		return at
 	}
 	return -1
-}
-
-func buildDecoyPlan(data []byte, o *decoyOption) (plan decoyPlan, ok bool, err error) {
-	start, end, found := sniSpan(data)
-	if !found {
-		return decoyPlan{}, false, nil
-	}
-	nameOnly := func(how string) decoyPlan {
-		decoy := hostDecoy(end-start, o.decoy)
-
-		if !bytes.HasSuffix(decoy, []byte(o.decoy)) {
-			how += " (a random name: " + o.decoy + " does not fit the " + strconv.Itoa(end-start) + " bytes of the real one)"
-		}
-		return decoyPlan{pre: data[:start], real: data[start:end], decoy: decoy, tail: data[end:], how: how}
-	}
-	switch o.method {
-	case decoyName:
-		return nameOnly("hostname"), true, nil
-	case decoySNI, decoyRecord:
-		decoy, ferr := fakeSNIDecoy(data, start, end, o.decoy)
-		if ferr != nil {
-			return nameOnly("hostname (hellostart: " + ferr.Error() + ")"), true, nil
-		}
-		if o.method == decoyRecord {
-			recEnd := tlsRecordEnd(data)
-			if len(data) >= recEnd && recEnd >= tlsHelloEnd(data) {
-				cut := end + bytesAfterName
-				if cut >= recEnd {
-					cut = (start + end) / 2
-				}
-				framed := tlsRecordSplit(data, cut)
-				whole := append(append([]byte{}, decoy...), data[end:recEnd]...)
-				if one := growHello(whole, end, tlsRecordHeader); framed != nil && one != nil {
-					n := len(one)
-
-					if len(framed) == n && one[n-1] == framed[n-1] {
-						n--
-					}
-					return decoyPlan{real: framed[:n], decoy: one[:n], tail: framed[n:], how: "fullhello"}, true, nil
-				}
-			}
-			return decoyPlan{real: data[:end], decoy: decoy, tail: data[end:], how: "hellostart (fullhello: no one record decoy)"}, true, nil
-		}
-		return decoyPlan{real: data[:end], decoy: decoy, tail: data[end:], how: "hellostart"}, true, nil
-	case decoyHex:
-		framed := tlsRecordSplit(data, len(o.raw))
-		if framed == nil {
-			return decoyPlan{how: "the hex decoy is not shorter than the ClientHello"}, false, nil
-		}
-		n := len(o.raw)
-		return decoyPlan{real: framed[:n], decoy: refreshed(o.raw, o.fresh), tail: framed[n:], how: "hex"}, true, nil
-	case decoyHello:
-		var decoy, framed []byte
-		if o.hello != nil {
-			if decoy = o.hello(o.decoy, len(data)); decoy != nil {
-				framed = tlsRecordSplit(data, len(decoy))
-			}
-		}
-		if framed == nil {
-			var herr error
-			if decoy, herr = freshHello(o.decoy); herr != nil {
-				return nameOnly("hostname (clienthello: no decoy ClientHello, " + herr.Error() + ")"), true, nil
-			}
-			framed = tlsRecordSplit(data, len(decoy))
-		}
-		if framed == nil {
-			full := *o
-			full.method = decoyRecord
-			plan, ok, err = buildDecoyPlan(data, &full)
-			plan.how += " (clienthello: the ClientHello is not whole in the write, or not longer than the decoy)"
-			return plan, ok, err
-		}
-		n := len(decoy)
-		return decoyPlan{real: framed[:n], decoy: decoy, tail: framed[n:], how: "clienthello"}, true, nil
-	}
-	return decoyPlan{}, false, errors.New("unknown decoy method")
 }

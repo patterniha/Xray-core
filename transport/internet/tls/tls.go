@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
+	"math"
 	"math/big"
 	"slices"
 	"sync/atomic"
@@ -12,7 +13,7 @@ import (
 
 	utls "github.com/refraction-networking/utls"
 	"github.com/xtls/xray-core/common/buf"
-	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/dice"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/utils"
 )
@@ -206,84 +207,79 @@ func (c *UConn) ConnectionState() tls.ConnectionState {
 	return state
 }
 
-func decoyHello(name string, id utls.ClientHelloID) ([]byte, error) {
-	var raw []byte
+// decoyHello is a ClientHello of fingerprint id for name, shorter than below, preferably
+// one with name early enough to be in the first packet.
+func decoyHello(name string, id utls.ClientHelloID, below int) (fits []byte) {
 	for range 24 {
-		d := utls.UClient(nil, &utls.Config{ServerName: name, InsecureSkipVerify: true}, id)
-		if err := d.BuildHandshakeState(); err != nil {
-			return nil, err
-		}
-		raw = d.HandshakeState.Hello.Raw
-		if bytes.Index(raw, []byte(name)) < 1000 {
+		u := utls.UClient(nil, &utls.Config{ServerName: name, InsecureSkipVerify: true}, id)
+		if u.BuildHandshakeState() != nil {
 			break
 		}
-		id.Seed = nil
+		raw := u.HandshakeState.Hello.Raw
+		hello := append([]byte{0x16, 3, 1, byte(len(raw) >> 8), byte(len(raw))}, raw...)
+		if len(hello) < below {
+			fits = hello
+			if bytes.Index(hello, []byte(name)) < 1000 {
+				break
+			}
+		}
+		id.Seed = nil // a new shape for the randomized fingerprints
 	}
-	return append([]byte{0x16, 3, 1, byte(len(raw) >> 8), byte(len(raw))}, raw...), nil
+	return fits
 }
 
-func EmbedDecoy(c net.Conn, u *utls.UConn) error {
+// EmbedDecoy gives a Decoy222 conn under c a decoy ClientHello in u's fingerprint. For
+// embed it goes inside u's ClientHello as an unknown extension, before a pre_shared_key,
+// which must stay last.
+func EmbedDecoy(c net.Conn, u *utls.UConn) {
+	id := u.ClientHelloID
+	if id == utls.HelloGolang {
+		return
+	}
 	for {
-		if d, ok := c.(interface {
+		switch d := c.(type) {
+		case interface {
 			SetDecoyHello(func(name string, below int) []byte)
-		}); ok {
-			if id := u.ClientHelloID; id != utls.HelloGolang {
-				d.SetDecoyHello(func(name string, below int) []byte {
-					for range 4 {
-						if hello, err := decoyHello(name, id); err == nil && len(hello) < below {
-							return hello
-						}
-					}
-					return nil
-				})
-			}
-			return nil
-		}
-		if d, ok := c.(interface {
+		}:
+			d.SetDecoyHello(func(name string, below int) []byte { return decoyHello(name, id, below) })
+			return
+		case interface {
 			DecoyName() string
 			SetDecoy([]byte)
-		}); ok {
-			if u.ClientHelloID == utls.HelloGolang {
-				return nil
-			}
+		}:
+			// BuildHandshakeState sets NextProtos to the fingerprint's ALPN, which WebsocketHandshakeContext reads.
 			config := *utils.AccessField[*utls.Config](u, "config")
 			defer func(protos []string) { config.NextProtos = protos }(config.NextProtos)
-			if err := u.BuildHandshakeState(); err != nil {
-				return err
+			hello := decoyHello(d.DecoyName(), id, math.MaxInt)
+			if hello == nil || u.BuildHandshakeState() != nil {
+				return
 			}
-			hello, err := decoyHello(d.DecoyName(), u.ClientHelloID)
-			if err != nil {
-				return err
-			}
-			d.SetDecoy(hello)
 			at := len(u.Extensions)
 			if at > 0 {
 				if _, psk := u.Extensions[at-1].(utls.PreSharedKeyExtension); psk {
 					at--
 				}
 			}
-			var b [1]byte
-			_, _ = rand.Read(b[:])
-			id := 0xff02 + uint16(b[0])%0xfd
-			if id == 0xffce {
-				id++
+			ext := uint16(0xff02 + dice.Roll(0xfc))
+			if ext >= 0xffce { // skip the old ESNI type
+				ext++
 			}
-			u.Extensions = slices.Insert(u.Extensions, at, utls.TLSExtension(&utls.GenericExtension{Id: id, Data: hello}))
-			return u.BuildHandshakeState()
+			u.Extensions = slices.Insert(u.Extensions, at, utls.TLSExtension(&utls.GenericExtension{Id: ext, Data: hello}))
+			if u.BuildHandshakeState() == nil {
+				d.SetDecoy(hello)
+			}
+			return
+		case interface{ RawConn() net.Conn }:
+			c = d.RawConn()
+		default:
+			return
 		}
-		r, ok := c.(interface{ RawConn() net.Conn })
-		if !ok {
-			return nil
-		}
-		c = r.RawConn()
 	}
 }
 
 func UClient(c net.Conn, config *tls.Config, fingerprint *utls.ClientHelloID) net.Conn {
 	utlsConn := utls.UClient(c, copyConfig(config), *fingerprint)
-	if err := EmbedDecoy(c, utlsConn); err != nil {
-		errors.LogWarningInner(context.Background(), err, "Decoy222 embed: the ClientHello carries no decoy")
-	}
+	EmbedDecoy(c, utlsConn)
 	return &UConn{UConn: utlsConn}
 }
 

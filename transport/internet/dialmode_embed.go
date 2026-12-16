@@ -6,23 +6,25 @@ import (
 	"bytes"
 	"context"
 	"syscall"
-	"time"
 
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/transport/internet/decoy"
 )
 
+// embedConn sends the first ClientHello in two parts: up to the decoy that tls.EmbedDecoy
+// put inside it with a low TTL, so it dies on the way and the decoy leads until the kernel
+// retransmits that part.
 type embedConn struct {
 	net.Conn
-	ctx    context.Context
-	name   string
-	decoy  []byte
-	ttl    int
-	ipv6   bool
-	strict bool
-	done   bool
-	past   bool
+	ctx           context.Context
+	name          string
+	decoy         []byte
+	ttl           int
+	ipv6          bool
+	strict        bool
+	helloSent     bool
+	handshakeDone bool
 }
 
 func newEmbedConn(ctx context.Context, conn net.Conn, opt *decoy.Option) (net.Conn, error) {
@@ -43,59 +45,44 @@ func (c *embedConn) SyscallConn() (syscall.RawConn, error) {
 	if sc, ok := c.Conn.(syscall.Conn); ok {
 		return sc.SyscallConn()
 	}
-	return nil, errors.New("embedConn: underlying connection is not a syscall.Conn")
-}
-
-func (c *embedConn) unchanged(p []byte, why string) (int, error) {
-	c.past = true
-	if c.strict {
-		return 0, errors.New("Decoy222 embed strict: ", why)
-	}
-	decoy.Count("unchanged")
-	errors.LogWarning(c.ctx, "Decoy222 embed: ", why, " for ", c.RemoteAddr(), ", sent unchanged")
-	return c.Conn.Write(p)
+	return nil, errors.New("no socket")
 }
 
 func (c *embedConn) Write(p []byte) (int, error) {
-	if c.done {
-		if !c.past {
-			if split := decoy.SplitName(p); split != nil {
-				if _, err := c.Conn.Write(split); err != nil {
-					return 0, err
-				}
-				return len(p), nil
-			}
-			c.past = len(p) > 0 && p[0] == 0x17
-		}
+	if c.handshakeDone {
 		return c.Conn.Write(p)
 	}
-	c.done = true
-	whole := len(p)
+	n := len(p)
 	if split := decoy.SplitName(p); split != nil {
 		p = split
+	} else {
+		c.handshakeDone = n > 0 && p[0] == 0x17
 	}
-	at := 0
-	if len(c.decoy) > 0 {
-		at = bytes.Index(p, c.decoy)
+	if c.helloSent {
+		return c.write(p, n)
 	}
+	c.helloSent = true
+	at := bytes.Index(p, c.decoy)
 	if at <= 0 {
-		return c.unchanged(p, "the first write carries no decoy (needs TLS or REALITY with a uTLS fingerprint, whole in one write)")
+		return c.withoutDecoy(p, n, "no decoy in the first write")
 	}
 	raw, err := c.SyscallConn()
 	if err != nil {
-		return c.unchanged(p, err.Error())
+		return c.withoutDecoy(p, n, err.Error())
 	}
-	def, err := getSocketTTL(raw, c.ipv6)
+	defaultTTL, err := getSocketTTL(raw, c.ipv6)
 	if err == nil {
 		err = setSocketTTL(raw, c.ipv6, c.ttl)
 	}
 	if err != nil {
-		return c.unchanged(p, "can't set the TTL: "+err.Error())
+		return c.withoutDecoy(p, n, "can't set the TTL: "+err.Error())
 	}
 	_, err = c.Conn.Write(p[:at])
-	time.Sleep(time.Millisecond)
-	if rerr := setSocketTTL(raw, c.ipv6, def); rerr != nil {
-		return 0, rerr
+	if err == nil && !waitSent(raw, uint64(at)) {
+		errors.LogWarning(c.ctx, "Decoy222 embed: low TTL part not sent within 1ms")
+	}
+	if rerr := setSocketTTL(raw, c.ipv6, defaultTTL); rerr != nil && err == nil {
+		err = errors.New("Decoy222 embed: can't restore the TTL").Base(rerr)
 	}
 	if err != nil {
 		return 0, err
@@ -104,5 +91,23 @@ func (c *embedConn) Write(p []byte) (int, error) {
 		return 0, err
 	}
 	decoy.Count("sent")
-	return whole, nil
+	errors.LogInfo(c.ctx, "Decoy222 embed: sent with ttl ", c.ttl)
+	return n, nil
+}
+
+func (c *embedConn) withoutDecoy(p []byte, n int, why string) (int, error) {
+	c.handshakeDone = true
+	if c.strict {
+		return 0, errors.New("Decoy222 embed: ", why)
+	}
+	decoy.Count("unchanged")
+	errors.LogWarning(c.ctx, "Decoy222 embed: ", why, ", sent without a decoy to ", c.RemoteAddr())
+	return c.write(p, n)
+}
+
+func (c *embedConn) write(p []byte, n int) (int, error) {
+	if _, err := c.Conn.Write(p); err != nil {
+		return 0, err
+	}
+	return n, nil
 }
