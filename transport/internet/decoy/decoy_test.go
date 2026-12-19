@@ -2,7 +2,10 @@ package decoy
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
+	"errors"
+	gonet "net"
 	"strings"
 	"testing"
 )
@@ -31,11 +34,8 @@ func wellFormed(t *testing.T, b []byte) {
 		t.Fatalf("record or handshake length off: len %d, record end %d, hello end %d", len(b), tlsRecordEnd(b), tlsHelloEnd(b))
 	}
 	p, end := helloExtensions(b)
-	if end != len(b) {
-		t.Fatalf("extensions end at %d, record at %d", end, len(b))
-	}
-	if _, stopped := extensionTypes(b, p, end); stopped != end {
-		t.Fatalf("extensions walk stops at %d, want %d", stopped, end)
+	if _, stopped := extensionTypes(b, p, end); end != len(b) || stopped != end {
+		t.Fatalf("extensions end at %d, walk stops at %d, record at %d", end, stopped, len(b))
 	}
 }
 
@@ -52,6 +52,80 @@ func reassemble(t *testing.T, b []byte) []byte {
 	return body
 }
 
+func TestParse(t *testing.T) {
+	ttl := func(n int) decoyDrop { return decoyDrop{kind: dropTTL, ttl: n} }
+	for _, c := range []struct {
+		spec string
+		want decoyOption
+	}{
+		{"chatgpt.com", decoyOption{decoy: "chatgpt.com"}},
+		{"auto.chatgpt.com", decoyOption{decoy: "chatgpt.com"}},
+		{"auto.ChatGPT.COM", decoyOption{decoy: "chatgpt.com"}},
+		{"17.a.b.example.com", decoyOption{drop: ttl(17), decoy: "a.b.example.com"}},
+		{"hello.www.chess.com", decoyOption{decoy: "www.chess.com"}},
+		{"hello.com", decoyOption{decoy: "hello.com"}},
+		{"swap.17.chess.com", decoyOption{method: decoySwap, drop: ttl(17), decoy: "chess.com"}},
+		{"get.chess.com", decoyOption{method: decoyGet, decoy: "chess.com"}},
+		{"get.auto.chess.com", decoyOption{method: decoyGet, decoy: "chess.com"}},
+		{"strict.post.9.chess.com", decoyOption{method: decoyPost, drop: ttl(9), strict: true, decoy: "chess.com"}},
+		{"strict.www.chess.com", decoyOption{strict: true, decoy: "www.chess.com"}},
+		{"strict.auto.chatgpt.com", decoyOption{strict: true, decoy: "chatgpt.com"}},
+		{"embed.chatgpt.com", decoyOption{method: decoyEmbed, decoy: "chatgpt.com"}},
+		{"embed.auto.chatgpt.com", decoyOption{method: decoyEmbed, decoy: "chatgpt.com"}},
+		{"strict.embed.3.chatgpt.com", decoyOption{method: decoyEmbed, drop: ttl(3), strict: true, decoy: "chatgpt.com"}},
+		{"embed.17.com", decoyOption{method: decoyEmbed, drop: ttl(17), decoy: "com"}},
+		{"auto.get.example.com", decoyOption{decoy: "get.example.com"}},
+		{"auto.hostname.md5.example.com", decoyOption{decoy: "hostname.md5.example.com"}},
+		{"clienthello.auto.hello.com", decoyOption{decoy: "hello.com"}},
+		{"strict.fullhello.17.chatgpt.com", decoyOption{method: decoySwap, drop: ttl(17), strict: true, decoy: "chatgpt.com"}},
+		{"hex.474554202F20", decoyOption{method: decoyHex}},
+		{"hex.0x474554202f20", decoyOption{method: decoyHex}},
+		{"hex.17.474554202F20", decoyOption{method: decoyHex, drop: ttl(17)}},
+		{"strict.hex.md5.0x474554202F20", decoyOption{method: decoyHex, drop: decoyDrop{kind: dropMD5}, strict: true}},
+	} {
+		got, ok := Parse(c.spec)
+		if !ok || got.method != c.want.method || got.drop != c.want.drop || got.strict != c.want.strict || got.decoy != c.want.decoy {
+			t.Errorf("%s: got %+v, %v", c.spec, got, ok)
+		}
+		if ok && got.method == decoyHex && string(got.raw) != "GET / " {
+			t.Errorf("%s: raw %q", c.spec, got.raw)
+		}
+	}
+	for _, bad := range []string{
+		"", "auto", "auto.", "embed", "md5", "strict", "strict.auto", "hellostart",
+		"0.a.com", "256.a.com", "+5.a.com", "017.a.com",
+		"auto-ipopt.chatgpt.com", "hellostart.auto.chatgpt.com", "hostname.17.chatgpt.com", "embed.auto-ipopt.a.com", "get.auto-ipopt.a.com",
+		"embed.md5.a.com", "embed.ipopt.a.com",
+		"hex.0x47455", "hex.0xzz", "hex.0x", "hex.SSH-2.0-OpenSSH", "hex.auto.4745542", "hex.auto.4745542F20", "hex.auto.chatgpt.com", "hex.auto.",
+		"auto.1.2.3.4", "auto.a.com.", "auto.a b.com", "auto.a..com", "auto.a_b.com",
+		"auto." + strings.Repeat("a", 64) + ".com", "auto." + strings.Repeat("a.", 127) + "com",
+	} {
+		if _, ok := Parse(bad); ok {
+			t.Errorf("%q must be refused", bad)
+		}
+	}
+}
+
+func TestOptionAccessors(t *testing.T) {
+	for _, c := range []struct{ spec, method, drop string }{
+		{"chess.com", "hello", "auto"},
+		{"fullhello.17.chess.com", "swap", "ttl 17"},
+		{"get.ipopt.chess.com", "get", "ipopt"},
+		{"hex.md5.474554202F20", "hex", "md5"},
+	} {
+		o, _ := Parse(c.spec)
+		if o.Method() != c.method || o.Drop() != c.drop {
+			t.Errorf("%s: method %q, drop %q", c.spec, o.Method(), o.Drop())
+		}
+	}
+	if o, _ := Parse("embed.a.com"); !o.Embedded() || o.EmbedTTL() != 1 || o.EmbedName() != "a.com" {
+		t.Errorf("embed: ttl %d, name %q", o.EmbedTTL(), o.EmbedName())
+	}
+	if o, _ := Parse("embed.3.a.com"); o.EmbedTTL() != 3 {
+		t.Errorf("embed.3: ttl %d", o.EmbedTTL())
+	}
+}
+
 func TestSniSpan(t *testing.T) {
 	h := hello(t, "blocked.example.org")
 	if got := nameOf(t, h); got != "blocked.example.org" {
@@ -64,7 +138,7 @@ func TestSniSpan(t *testing.T) {
 	}
 }
 
-func TestFakeSNIDecoyLengths(t *testing.T) {
+func TestFakeSNIDecoyKeepsTheLength(t *testing.T) {
 	real := "blocked-site.example.org"
 	h := hello(t, real)
 	start, end, _ := sniSpan(h)
@@ -76,42 +150,18 @@ func TestFakeSNIDecoyLengths(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", decoy, err)
 		}
-		if len(d) != end {
-			t.Fatalf("%s: decoy has %d bytes, want %d", decoy, len(d), end)
-		}
-		if got := nameOf(t, d); got != decoy {
-			t.Fatalf("decoy names %q, want %q", got, decoy)
+		if len(d) != end || nameOf(t, d) != decoy {
+			t.Fatalf("%s: %d bytes, want %d, name %q", decoy, len(d), end, nameOf(t, d))
 		}
 	}
 	if _, err := fakeSNIDecoy(h, start, end, strings.Repeat("x", len(real)+33)); err == nil {
-		t.Fatal("a decoy name longer than the session id can absorb must fail")
-	}
-}
-
-func TestHostDecoy(t *testing.T) {
-	for n := 1; n < 254; n++ {
-		d := hostDecoy(n, "example.com")
-		if len(d) != n {
-			t.Fatalf("n %d: got %d bytes", n, len(d))
-		}
-		if n == 11 && string(d) != "example.com" {
-			t.Fatalf("same length must be the name itself, got %q", d)
-		}
-		if n >= 13 && n <= 75 && !bytes.HasSuffix(d, []byte(".example.com")) {
-			t.Fatalf("n %d: want a subdomain, got %q", n, d)
-		}
-		for _, label := range bytes.Split(d, []byte(".")) {
-			if len(label) > 63 {
-				t.Fatalf("n %d: label of %d bytes in %q", n, len(label), d)
-			}
-		}
+		t.Fatal("a name longer than the session ID can absorb must fail")
 	}
 }
 
 func TestTLSRecordSplit(t *testing.T) {
 	h := hello(t, "blocked.example.org")
-	framed := tlsRecordSplit(h, 50, 100)
-	if !bytes.Equal(reassemble(t, framed), h[tlsRecordHeader:]) {
+	if !bytes.Equal(reassemble(t, tlsRecordSplit(h, 50, 100)), h[tlsRecordHeader:]) {
 		t.Fatal("records don't reassemble to the original body")
 	}
 	for _, cuts := range [][]int{{0}, {5}, {len(h)}, {60, 50}} {
@@ -121,46 +171,81 @@ func TestTLSRecordSplit(t *testing.T) {
 	}
 }
 
-func TestBuildDecoyPlan(t *testing.T) {
-	real := "blocked-site.example.org"
-	h := hello(t, real)
-	appData := append(append([]byte{}, h...), 0x17, 3, 3, 0, 2, 'h', 'i')
-	for _, method := range []decoyMethod{decoyName, decoySNI, decoyRecord, decoyHello} {
-		for _, decoy := range []string{"ok.example.com", "a.very.long.whitelisted.name.example.com"} {
-			o := &decoyOption{method: method, decoy: decoy}
-			plan, ok, err := buildDecoyPlan(appData, o)
-			if err != nil || !ok {
-				t.Fatalf("method %d: ok %v err %v", method, ok, err)
-			}
-			if len(plan.real) != len(plan.decoy) || len(plan.real) == 0 {
-				t.Fatalf("method %d (%s): real %d bytes, decoy %d", method, plan.how, len(plan.real), len(plan.decoy))
-			}
-			stream := append(append(append([]byte{}, plan.pre...), plan.real...), plan.tail...)
-			if !bytes.Equal(reassemble(t, stream), reassemble(t, appData)) {
-				t.Fatalf("method %d (%s): the real stream changed", method, plan.how)
-			}
-			seen := append(append(append([]byte{}, plan.pre...), plan.decoy...), plan.tail...)
-			if got := nameOf(t, seen); got == real {
-				t.Fatalf("method %d (%s): the middlebox still reads the real name", method, plan.how)
-			}
-			switch plan.how {
-			case "fullhello", "clienthello":
-				wellFormed(t, plan.decoy)
-				if sid := helloSessionID(plan.decoy); plan.how == "clienthello" && (sid == nil || bytes.Equal(sid, helloSessionID(appData))) {
-					t.Fatal("hello: Read tells the decoy from the real ClientHello by its own session ID")
-				}
-				if nameOf(t, plan.decoy) != decoy {
-					t.Fatalf("%s: decoy names %q", plan.how, nameOf(t, plan.decoy))
-				}
-			case "hellostart":
-				if nameOf(t, plan.decoy) != decoy {
-					t.Fatalf("sni: decoy names %q", nameOf(t, plan.decoy))
-				}
-			}
+func TestPlanPerMethod(t *testing.T) {
+	h := hello(t, "blocked-site.example.org")
+	data := append(append([]byte{}, h...), 0x17, 3, 3, 0, 2, 'h', 'i')
+	long := "a.very.long.whitelisted.name.example.com"
+	for _, c := range []struct {
+		spec, how string
+		name      string
+		prefix    string
+	}{
+		{spec: "swap.ok.example.com", how: "swap", name: "ok.example.com"},
+		{spec: "swap." + long, how: "swap", name: long},
+		{spec: "hello.ok.example.com", how: "hello", name: "ok.example.com"},
+		{spec: "get.chess.com", how: "get", prefix: "GET / HTTP/1.1\r\nHost: chess.com\r\nX-Pad: a"},
+		{spec: "post.chess.com", how: "post", prefix: "POST /api HTTP/1.1\r\nHost: chess.com\r\nX-Pad: a"},
+		{spec: "hex.5." + hex.EncodeToString([]byte("SSH-2.0-OpenSSH_9.6\r\n")), how: "hex", prefix: "SSH-2.0-OpenSSH_9.6\r\n"},
+	} {
+		o, _ := Parse(c.spec)
+		plan, ok := buildDecoyPlan(data, o)
+		if !ok || plan.how != c.how || plan.why != "" || len(plan.real) != len(plan.decoy) {
+			t.Fatalf("%s: ok %v, how %q, why %q, real %d, decoy %d", c.spec, ok, plan.how, plan.why, len(plan.real), len(plan.decoy))
+		}
+		stream := append(append([]byte{}, plan.real...), plan.tail...)
+		if !bytes.Equal(reassemble(t, stream), reassemble(t, data)) {
+			t.Fatalf("%s: the real stream changed", c.spec)
+		}
+		seen := append(append([]byte{}, plan.decoy...), plan.tail...)
+		if c.name != "" && !strings.HasSuffix(nameOf(t, seen), c.name) || !bytes.HasPrefix(seen, []byte(c.prefix)) {
+			t.Fatalf("%s: the middlebox reads %q", c.spec, seen[:60])
+		}
+		if c.how == "swap" || c.how == "hello" {
+			wellFormed(t, plan.decoy)
+		}
+		if sid := helloSessionID(plan.decoy); c.how == "hello" && (sid == nil || bytes.Equal(sid, helloSessionID(data))) {
+			t.Fatalf("%s: Read can't tell the decoy from the real ClientHello by its session ID", c.spec)
 		}
 	}
-	if _, ok, err := buildDecoyPlan([]byte("GET / HTTP/1.1\r\n\r\n"), &decoyOption{method: decoySNI, decoy: "a.com"}); ok || err != nil {
+	if _, ok := buildDecoyPlan([]byte("GET / HTTP/1.1\r\n\r\n"), &decoyOption{method: decoySwap, decoy: "a.com"}); ok {
 		t.Fatal("data without a server name must go out unchanged")
+	}
+}
+
+func TestPlanFallbacks(t *testing.T) {
+	h := hello(t, "blocked-site.example.org")
+	long := strings.Repeat("a", 60) + ".example.com"
+	tooLong := func(string, int) []byte { return make([]byte, len(h)) }
+	for _, c := range []struct {
+		name string
+		data []byte
+		o    decoyOption
+		how  string
+		why  string
+		ok   bool
+	}{
+		{"hello callback too long", h, decoyOption{decoy: "a.com", hello: tooLong}, "hello", "", true},
+		{"hello callback gives none", h, decoyOption{decoy: "a.com", hello: func(string, int) []byte { return nil }}, "hello", "", true},
+		{"hello not whole", h[:len(h)-1], decoyOption{decoy: "a.com"}, "", "hello: the ClientHello is not whole in the write, or not longer than the decoy; swap: the ClientHello is not one whole record", false},
+		{"swap with a name the session ID can't absorb", h, decoyOption{method: decoySwap, decoy: long}, "", "swap: the session ID is too short for the longer name", false},
+		{"hex as long as the hello", h, decoyOption{method: decoyHex, raw: make([]byte, len(h))}, "", "the hex decoy is not shorter than the ClientHello", false},
+	} {
+		plan, ok := buildDecoyPlan(c.data, &c.o)
+		if ok != c.ok || plan.how != c.how || plan.why != c.why || len(plan.real) != len(plan.decoy) {
+			t.Errorf("%s: ok %v, how %q, why %q, real %d, decoy %d", c.name, ok, plan.how, plan.why, len(plan.real), len(plan.decoy))
+		}
+	}
+}
+
+func TestSwapPlanSendsAWholeDecoyThenARecord(t *testing.T) {
+	h := hello(t, "blocked-site.example.org")
+	plan, _ := buildDecoyPlan(h, &decoyOption{method: decoySwap, decoy: "ok.example.com"})
+	if plan.how != "swap" || len(plan.decoy) != len(plan.real) || len(plan.tail) <= tlsRecordHeader || plan.tail[0] != tlsHandshakeRecord {
+		t.Fatalf("how %q, decoy %d, real %d, tail %x", plan.how, len(plan.decoy), len(plan.real), plan.tail)
+	}
+	wellFormed(t, plan.decoy)
+	if nameOf(t, plan.decoy) != "ok.example.com" {
+		t.Fatalf("the middlebox reads %q", nameOf(t, plan.decoy))
 	}
 }
 
@@ -175,103 +260,28 @@ func TestDecoyHelloIsFreshPerConnection(t *testing.T) {
 	if nameOf(t, a) != "fresh.example.com" || len(a) != len(b) {
 		t.Fatalf("name %q, lengths %d and %d", nameOf(t, a), len(a), len(b))
 	}
-	random := func(h []byte) []byte { return h[tlsRecordHeader+tlsHandshakeHeader+2 : tlsSessionIDAt] }
-	if bytes.Equal(random(a), random(b)) || bytes.Equal(helloSessionID(a), helloSessionID(b)) {
-		t.Fatal("two decoys share their random or their session ID")
-	}
 	differ := 0
 	for i := range a {
 		if a[i] != b[i] {
 			differ++
 		}
 	}
-	// random 32, session ID 32, X25519 key 32: about 96 bytes, never the framing
-	if differ < 70 || differ > 96 {
+	if differ < 70 || differ > 96 || bytes.Equal(helloSessionID(a), helloSessionID(b)) {
 		t.Fatalf("%d bytes differ between two decoys, want the 96 random ones", differ)
 	}
 }
 
-func TestHexPlan(t *testing.T) {
-	hello, err := freshHello("real.example.org")
-	if err != nil {
-		t.Fatal(err)
-	}
-	o, _ := Parse("hex.auto." + hex.EncodeToString([]byte("GET / HTTP/1.1\r\nHost: a.com\r\n\r\n")))
-	plan, ok, err := buildDecoyPlan(hello, o)
-	if !ok || err != nil || len(plan.real) != len(o.raw) || !bytes.Equal(plan.decoy, o.raw) || u16(plan.real, 3) != len(o.raw)-tlsRecordHeader {
-		t.Fatalf("plan %+v, %v, %v", plan, ok, err)
-	}
-	if len(plan.real)+len(plan.tail) != len(hello)+tlsRecordHeader {
-		t.Fatal("the real bytes are not the hello in two records")
-	}
-	small, _ := freshHello("a.com")
-	o, _ = Parse("hex.auto." + hex.EncodeToString(small))
-	a, _, _ := buildDecoyPlan(hello, o)
-	b, _, _ := buildDecoyPlan(hello, o)
-	as, ae, _ := sniSpan(a.decoy)
-	if len(o.fresh) != 3 || bytes.Equal(a.decoy, b.decoy) || bytes.Equal(helloSessionID(a.decoy), helloSessionID(b.decoy)) || string(a.decoy[as:ae]) != "a.com" || len(a.decoy) != len(small) {
-		t.Fatalf("a ClientHello decoy must change per connection and keep its name: %d spans", len(o.fresh))
+func TestHexClientHelloIsFreshPerConnection(t *testing.T) {
+	real := hello(t, "real.example.org")
+	small := hello(t, "a.com")
+	o, _ := Parse("hex.auto." + hex.EncodeToString(small))
+	a, _ := buildDecoyPlan(real, o)
+	b, _ := buildDecoyPlan(real, o)
+	if len(o.fresh) != 3 || bytes.Equal(a.decoy, b.decoy) || bytes.Equal(helloSessionID(a.decoy), helloSessionID(b.decoy)) || nameOf(t, a.decoy) != "a.com" {
+		t.Fatalf("a ClientHello hex decoy must change per connection and keep its name: %d spans", len(o.fresh))
 	}
 	for cut := range small {
 		freshSpans(small[:cut])
-	}
-	o.raw, o.fresh = make([]byte, len(hello)), nil
-	if _, ok, _ := buildDecoyPlan(hello, o); ok {
-		t.Fatal("a decoy as long as the hello must not be planned")
-	}
-}
-
-func TestParse(t *testing.T) {
-	for _, c := range []struct {
-		spec string
-		want decoyOption
-	}{
-		{"auto.chatgpt.com", decoyOption{method: decoyHello, decoy: "chatgpt.com"}},
-		{"17.a.b.example.com", decoyOption{method: decoyHello, mode: dropTTL, ttl: 17, decoy: "a.b.example.com"}},
-		{"auto-ipopt.chatgpt.com", decoyOption{method: decoyHello, noopFallback: true, decoy: "chatgpt.com"}},
-		{"hellostart.md5.chatgpt.com", decoyOption{method: decoySNI, mode: dropMD5, decoy: "chatgpt.com"}},
-		{"fullhello.ipopt.chatgpt.com", decoyOption{method: decoyRecord, mode: dropOptions, decoy: "chatgpt.com"}},
-		{"hostname.255.chatgpt.com", decoyOption{method: decoyName, mode: dropTTL, ttl: 255, decoy: "chatgpt.com"}},
-		{"clienthello.auto.hello.com", decoyOption{method: decoyHello, decoy: "hello.com"}},
-		{"strict.fullhello.17.chatgpt.com", decoyOption{method: decoyRecord, mode: dropTTL, ttl: 17, strict: true, decoy: "chatgpt.com"}},
-		{"strict.auto.chatgpt.com", decoyOption{method: decoyHello, strict: true, decoy: "chatgpt.com"}},
-		{"auto.ChatGPT.COM", decoyOption{method: decoyHello, decoy: "chatgpt.com"}},
-		// a name that starts like a method or a drop is still a name, after the drop
-		{"auto.hostname.md5.example.com", decoyOption{method: decoyHello, decoy: "hostname.md5.example.com"}},
-	} {
-		got, ok := Parse(c.spec)
-		if !ok || got.method != c.want.method || got.mode != c.want.mode || got.ttl != c.want.ttl || got.noopFallback != c.want.noopFallback || got.strict != c.want.strict || got.decoy != c.want.decoy {
-			t.Errorf("%s: got %+v, %v", c.spec, got, ok)
-		}
-	}
-	if o, ok := Parse("hex.17.474554202F20"); !ok || o.method != decoyHex || string(o.raw) != "GET / " {
-		t.Errorf("hex: got %+v, %v", o, ok)
-	}
-	for _, bad := range []string{"hex.auto.4745542", "hex.auto.4745542F20", "hex.auto.chatgpt.com", "hex.auto.", "", "auto", "auto.", "chatgpt.com", "0.a.com", "256.a.com", "fast.a.com", "hellostart.a.com", "hellostart", "hello.auto.a.com", "sni.auto.a.com", "strict", "strict.auto", "auto.1.2.3.4", "auto.a.com.", "auto.a b.com", "md5", "HELLO.auto.a.com", "+5.a.com", "017.a.com"} {
-		if _, ok := Parse(bad); ok {
-			t.Errorf("%q must be refused", bad)
-		}
-	}
-}
-
-// With nothing after the ClientHello, record keeps its last byte out of the decoy: sent
-// after it, that byte lets the kernel resend the lost decoy at once.
-func TestRecordPlanLeavesATail(t *testing.T) {
-	h := hello(t, "blocked-site.example.org")
-	plan, ok, err := buildDecoyPlan(h, &decoyOption{method: decoyRecord, decoy: "ok.example.com"})
-	if err != nil || !ok || plan.how != "fullhello" {
-		t.Fatalf("plan %q ok %v err %v", plan.how, ok, err)
-	}
-	if len(plan.tail) != 1 || len(plan.real) != len(plan.decoy) {
-		t.Fatalf("tail %d bytes, real %d, decoy %d", len(plan.tail), len(plan.real), len(plan.decoy))
-	}
-	seen := append(append([]byte{}, plan.decoy...), plan.tail...)
-	wellFormed(t, seen)
-	if nameOf(t, seen) != "ok.example.com" {
-		t.Fatalf("the middlebox reads %q", nameOf(t, seen))
-	}
-	if !bytes.Equal(reassemble(t, append(append([]byte{}, plan.real...), plan.tail...)), reassemble(t, h)) {
-		t.Fatal("the real stream changed")
 	}
 }
 
@@ -295,5 +305,50 @@ func TestSecondHelloAt(t *testing.T) {
 	}
 	if !isChangeCipherSpec(ccs) || isChangeCipherSpec(h) {
 		t.Error("isChangeCipherSpec")
+	}
+}
+
+func TestRequestDecoyLength(t *testing.T) {
+	name := strings.Repeat("a.", 125) + "com"
+	for n := 1; n <= requestDecoyBytes; n++ {
+		if d := requestDecoy("POST", "/api", name, n); len(d) != n {
+			t.Fatalf("n %d: %d bytes", n, len(d))
+		}
+	}
+}
+
+func TestSplitName(t *testing.T) {
+	h := hello(t, "blocked-site.example.org")
+	split := SplitName(h)
+	if split == nil || bytes.Contains(split, []byte("blocked-site.example.org")) || !bytes.Equal(reassemble(t, split), h[tlsRecordHeader:]) {
+		t.Fatal("the name must be cut across two records that reassemble to the hello")
+	}
+	if SplitName([]byte("GET / HTTP/1.1\r\n\r\n")) != nil {
+		t.Fatal("no name, no split")
+	}
+}
+
+func TestForeignAddress(t *testing.T) {
+	old := lookupDecoy
+	defer func() { lookupDecoy = old }()
+	own := []gonet.IP{gonet.ParseIP("104.18.137.67"), gonet.ParseIP("2606:4700::6812:8943")}
+	lookupDecoy = func(_ context.Context, name string) ([]gonet.IP, error) {
+		if name == "ok.example.com" {
+			return own, nil
+		}
+		return nil, errors.New("no such host")
+	}
+	for _, c := range []struct {
+		name, ip string
+		foreign  bool
+	}{
+		{"ok.example.com", "104.18.137.67", false},
+		{"ok.example.com", "2606:4700::6812:8943", false},
+		{"ok.example.com", "104.19.54.88", true},
+		{"unresolved.example.com", "104.19.54.88", false},
+	} {
+		if got := foreignAddress(context.Background(), c.name, gonet.ParseIP(c.ip)); got != c.foreign {
+			t.Errorf("%s on %s: foreign %v, want %v", c.name, c.ip, got, c.foreign)
+		}
 	}
 }

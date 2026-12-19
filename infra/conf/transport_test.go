@@ -731,3 +731,47 @@ func TestXDriveXmux(t *testing.T) {
 		t.Error("Build accepted maxConnections with maxConcurrency")
 	}
 }
+
+func TestDecoy222EmbedConfig(t *testing.T) {
+	var lines logLines
+	log.RegisterHandler(&lines)
+
+	for _, c := range []struct {
+		stream string
+		err    bool
+		warn   string
+	}{
+		{`"security": "tls"`, false, ""},
+		{`"security": "tls", "tlsSettings": {"fingerprint": "firefox"}`, false, ""},
+		{`"security": "tls", "tlsSettings": {"fingerprint": "unsafe"}`, false, "uTLS"},
+		{`"security": "tls", "tlsSettings": {"fingerprint": "hellogolang"}`, false, "uTLS"},
+		{`"security": "none"`, false, "uTLS"},
+		{`"security": "tls", "finalmask": {"tcp": [{"type": "fragment", "settings": {"packets": "tlshello", "length": "10-20", "delay": "0"}}]}`, false, "finalmask"},
+		{`"security": "tls", "sockopt": {"dialMode": "Decoy222.embed.a.com", "tcpFastOpen": true}`, true, ""},
+		{`"security": "tls", "sockopt": {"dialMode": "Decoy222.embed.md5.a.com"}`, true, ""},
+	} {
+		lines = nil
+		stream := c.stream
+		if !strings.Contains(stream, "sockopt") {
+			stream += `, "sockopt": {"dialMode": "Decoy222.embed.a.com"}`
+		}
+		config := new(StreamConfig)
+		if err := json.Unmarshal([]byte(`{"network": "raw", `+stream+`}`), config); err != nil {
+			t.Fatalf("%s: %v", stream, err)
+		}
+		_, err := config.Build()
+		if (err != nil) != c.err {
+			t.Errorf("%s: %v", stream, err)
+			continue
+		}
+		warned := ""
+		for _, line := range lines {
+			if strings.HasPrefix(line, "[Warning]") && strings.Contains(line, "embed") {
+				warned = line
+			}
+		}
+		if c.warn == "" && warned != "" || !strings.Contains(warned, c.warn) {
+			t.Errorf("%s: warned %q, want %q", stream, warned, c.warn)
+		}
+	}
+}
