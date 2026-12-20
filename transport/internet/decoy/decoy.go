@@ -95,6 +95,8 @@ type decoyOption struct {
 	raw    []byte
 	fresh  [][2]int
 	hello  func(name string, below int) []byte
+	// Windows: TransmitFile even as administrator, no WinDivert
+	transmitFile bool
 }
 
 type Option = decoyOption
@@ -110,6 +112,10 @@ func Parse(spec string) (*Option, bool) {
 	word, rest, _ := strings.Cut(spec, ".")
 	if word == "strict" {
 		o.strict = true
+		word, rest, _ = strings.Cut(rest, ".")
+	}
+	if word == "transmitfile" && strings.Contains(rest, ".") {
+		o.transmitFile = true
 		word, rest, _ = strings.Cut(rest, ".")
 	}
 	if (word == "hellostart" || word == "hostname") && strings.Contains(rest, ".") {
@@ -158,6 +164,8 @@ func NewConn(ctx context.Context, conn gonet.Conn, opt *Option, controllers []Co
 func (o *Option) Embedded() bool { return o.method == decoyEmbed }
 
 func (o *Option) Strict() bool { return o.strict }
+
+func (o *Option) TransmitFile() bool { return o.transmitFile }
 
 func (o *Option) Method() string { return methods[o.method].word }
 

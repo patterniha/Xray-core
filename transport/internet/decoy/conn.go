@@ -79,7 +79,7 @@ func (c *decoyConn) Read(p []byte) (int, error) {
 
 func (c *decoyConn) pickDrop() (decoyDrop, bool) {
 	if c.opt.drop.kind != dropAuto {
-		return c.opt.drop, c.opt.drop.usable(c.ipv6)
+		return c.opt.drop, c.usable(c.opt.drop)
 	}
 	ttl := c.autoTTL()
 	for range 2 {
@@ -87,7 +87,7 @@ func (c *decoyConn) pickDrop() (decoyDrop, bool) {
 			return decoyDrop{kind: dropTTL, ttl: ttl}, true
 		}
 		for kind := dropTTL + 1; kind < dropKinds; kind++ {
-			if d := (decoyDrop{kind: kind}); d.usable(c.ipv6) && ttls.works(c.key, kind) {
+			if d := (decoyDrop{kind: kind}); c.usable(d) && ttls.works(c.key, kind) {
 				return d, true
 			}
 		}

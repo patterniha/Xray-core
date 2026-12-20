@@ -106,6 +106,9 @@ func describeDecoy(w io.Writer, dialMode string) error {
 	}
 	fmt.Fprintln(w, "dialMode: valid")
 	fmt.Fprintln(w, "strict:", o.Strict())
+	if o.TransmitFile() {
+		fmt.Fprintln(w, "transmitfile: true (Windows: no WinDivert)")
+	}
 	fmt.Fprintln(w, "method:", o.Method())
 	fmt.Fprintln(w, "drop:", o.Drop())
 	if name := o.EmbedName(); name != "" {

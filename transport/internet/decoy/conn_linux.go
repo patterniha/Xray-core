@@ -50,7 +50,7 @@ var drops = [dropKinds]struct {
 	},
 }
 
-func (d decoyDrop) usable(ipv6 bool) bool { return drops[d.kind].usable(ipv6) }
+func (c *decoyConn) usable(d decoyDrop) bool { return drops[d.kind].usable(c.ipv6) }
 
 type decoyConn struct {
 	net.Conn

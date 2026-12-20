@@ -60,9 +60,13 @@ func connInfo(raw syscall.RawConn) (info *tcpInfo) {
 	return info
 }
 
-func (d decoyDrop) usable(ipv6 bool) bool {
-	return d.kind == dropTTL || d.kind == dropOptions && !ipv6 || d.kind == dropMD5 && divertReady()
+func (c *decoyConn) usable(d decoyDrop) bool {
+	return d.kind == dropTTL || d.kind == dropOptions && !c.ipv6 || d.kind == dropMD5 && c.useDivert()
 }
+
+// useDivert: WinDivert when xray runs as administrator, unless transmitfile is set; then the
+// driver is not even loaded
+func (c *decoyConn) useDivert() bool { return !c.opt.transmitFile && divertReady() }
 
 func setDrop(h windows.Handle, d decoyDrop, ipv6 bool) (undo func() error, err error) {
 	if d.kind == dropOptions {
@@ -126,6 +130,9 @@ func (c *decoyConn) spoof(p []byte, skip int, first bool) (int, error) {
 		why := "no way to drop the decoy is known"
 		if drop.kind == dropMD5 {
 			why = drop.String() + " needs WinDivert, which needs xray to run as administrator (x86 builds only)"
+			if c.opt.transmitFile {
+				why = drop.String() + " needs WinDivert, which transmitfile turns off"
+			}
 		}
 		return c.unchanged(p, why)
 	}
@@ -146,7 +153,7 @@ func (c *decoyConn) spoof(p []byte, skip int, first bool) (int, error) {
 			return sent + n, err
 		}
 	}
-	divert := divertReady()
+	divert := c.useDivert()
 	if first {
 		// set before the send: the answer can arrive before it returns
 		c.drop, c.end, c.before, c.divert = drop, len(pre)+len(plan.real), before, divert
@@ -167,10 +174,14 @@ func (c *decoyConn) spoof(p []byte, skip int, first bool) (int, error) {
 			Count("sent")
 			go c.watchDecoy()
 		}
+		by := "TransmitFile"
+		if divert {
+			by = "WinDivert"
+		}
 		if plan.why != "" {
-			errors.LogWarning(c.ctx, "Decoy222: ", plan.how, " decoy sent to ", c.addr, " with ", drop, ", ", plan.why)
+			errors.LogWarning(c.ctx, "Decoy222: ", plan.how, " decoy sent to ", c.addr, " with ", drop, " by ", by, ", ", plan.why)
 		} else {
-			errors.LogInfo(c.ctx, "Decoy222: ", plan.how, " decoy sent to ", c.addr, " with ", drop)
+			errors.LogInfo(c.ctx, "Decoy222: ", plan.how, " decoy sent to ", c.addr, " with ", drop, " by ", by)
 		}
 	case intact && !c.opt.strict:
 		Count("unchanged")
