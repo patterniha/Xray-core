@@ -17,8 +17,6 @@ import (
 	"github.com/xtls/xray-core/common/net"
 )
 
-// On loopback nothing drops the decoy, so the server reads its name: that shows the dialer
-// put the decoy ahead of the real ClientHello.
 func TestDialModeFakeSniSendsTheDecoyFirst(t *testing.T) {
 	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "t"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}

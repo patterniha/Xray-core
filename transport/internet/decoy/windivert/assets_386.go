@@ -1,0 +1,10 @@
+//go:build windows && 386
+
+package windivert
+
+import _ "embed"
+
+//go:embed assets/WinDivert32.sys
+var sysBytes []byte
+
+func driverAsset() (assetFile, bool) { return assetFile{"WinDivert32.sys", sysBytes}, true }

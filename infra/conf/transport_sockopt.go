@@ -213,19 +213,17 @@ func (c *SocketConfig) Build() (*internet.SocketConfig, error) {
 		}
 	}
 
-	// a "Decoy222" dialMode is checked here: at dial time its error is only an info line per connection
-	spoof, err := internet.CheckDialMode(c.DialMode)
+	decoyOpt, err := internet.CheckDialMode(c.DialMode)
 	if err != nil {
 		return nil, err
 	}
-	if spoof {
+	if decoyOpt != nil {
 		switch {
-		case runtime.GOOS != "linux" && runtime.GOOS != "android":
-			return nil, errors.New(`dialMode "Decoy222" works only on Linux and Android`)
+		case !decoyOpt.Embedded() && runtime.GOOS != "linux" && runtime.GOOS != "android" && runtime.GOOS != "windows":
+			return nil, errors.New(`dialMode "Decoy222" works only on Linux, Android and Windows, except embed`)
 		case tfo > 0 || c.TcpMptcp:
 			return nil, errors.New(`dialMode "Decoy222" can't be combined with tcpFastOpen or tcpMptcp`)
 		case c.DialerProxy != "":
-			// the dial goes through another outbound: there is no socket of its own to act on
 			errors.LogWarning(context.Background(), `dialMode "Decoy222" does nothing on an outbound with dialerProxy "`, c.DialerProxy, `": set it on that outbound`)
 		}
 	}

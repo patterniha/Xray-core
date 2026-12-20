@@ -22,7 +22,6 @@ var (
 	effectiveSystemDialer SystemDialer = &DefaultSystemDialer{}
 )
 
-// decoyUDPWarning: said once, a freedom outbound dials UDP all the time.
 var decoyUDPWarning sync.Once
 
 type SystemDialer interface {
@@ -71,22 +70,27 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
 		return conn, err
 	}
 
-	// Decoy222: a decoy ClientHello ahead of the first write, see package decoy.
-	if dialOpts != nil && dialOpts.fakeSni != nil && dest.Network != net.Network_TCP {
-		decoyUDPWarning.Do(func() {
-			errors.LogWarning(ctx, `dialMode "Decoy222" acts on TCP only: UDP and QUIC connections (h3, Hysteria) are sent as they are`)
-		})
-	}
-	if dialOpts != nil && dialOpts.fakeSni != nil && dest.Network == net.Network_TCP {
-		ControllersLock.Lock()
-		controllers := slices.Clone(Controllers)
-		ControllersLock.Unlock()
-		decoyConn, err := decoy.NewConn(conn, dialOpts.fakeSni, controllers)
+	if dialOpts != nil && dialOpts.fakeSni != nil {
+		if dest.Network != net.Network_TCP {
+			decoyUDPWarning.Do(func() {
+				errors.LogWarning(ctx, `dialMode "Decoy222" acts on TCP only: UDP and QUIC connections (h3, Hysteria) are sent as they are`)
+			})
+			return conn, nil
+		}
+		var wrapped net.Conn
+		if dialOpts.fakeSni.Embedded() {
+			wrapped, err = newEmbedConn(ctx, conn, dialOpts.fakeSni)
+		} else {
+			ControllersLock.Lock()
+			controllers := slices.Clone(Controllers)
+			ControllersLock.Unlock()
+			wrapped, err = decoy.NewConn(ctx, conn, dialOpts.fakeSni, controllers)
+		}
 		if err != nil {
 			conn.Close()
 			return nil, err
 		}
-		return decoyConn, nil
+		return wrapped, nil
 	}
 
 	// Apply the oob and ttl options for the connection's remote IP family to its first

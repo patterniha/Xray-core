@@ -161,6 +161,7 @@ func UClient(c net.Conn, config *Config, ctx context.Context, dest net.Destinati
 		return nil, errors.New("REALITY: failed to get fingerprint")
 	}
 	uConn.UConn = utls.UClient(c, utlsConfig, *fingerprint)
+	tls.EmbedDecoy(c, uConn.UConn)
 	{
 		uConn.BuildHandshakeState()
 		hello := uConn.HandshakeState.Hello
