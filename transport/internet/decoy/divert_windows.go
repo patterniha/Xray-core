@@ -5,33 +5,28 @@ package decoy
 import (
 	"context"
 	"encoding/binary"
+	goerrors "errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"runtime"
 	"sync"
 	"time"
-	"unsafe"
 
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/transport/internet/decoy/windivert"
 	"golang.org/x/sys/windows"
 )
 
 const (
-	divertWait         = time.Second
-	divertPacketMost   = 40 + 0xffff
-	divertShutdownRecv = 1
+	divertWait = time.Second
 	// every path carries a packet this long (the IPv6 minimum MTU)
 	divertSafeLength = 1280
 	tcpMD5Option     = 19
 )
 
-var divertOpen, divertRecv, divertInject, divertClose, divertShutdown, divertChecksums *windows.LazyProc
-
 var divertErrors = map[windows.Errno]string{
-	windows.ERROR_FILE_NOT_FOUND:             "WinDivert64.sys is not next to WinDivert.dll",
 	windows.ERROR_INVALID_IMAGE_HASH:         "the WinDivert driver has no valid signature",
+	windows.ERROR_SERVICE_DISABLED:           "the WinDivert driver service is disabled",
 	windows.ERROR_DRIVER_FAILED_PRIOR_UNLOAD: "another version of the WinDivert driver is loaded",
 	windows.ERROR_DRIVER_BLOCKED:             "the WinDivert driver is blocked by security software",
 	windows.EPT_S_NOT_REGISTERED:             "the Base Filtering Engine service is disabled",
@@ -40,70 +35,50 @@ var divertErrors = map[windows.Errno]string{
 // a driver that fails to load is not tried again: xray then works without it until restarted
 var divertReady = sync.OnceValue(func() bool {
 	ctx := context.Background()
-	exe, err := os.Executable()
-	if err != nil {
-		return false
-	}
-	path := filepath.Join(filepath.Dir(exe), "WinDivert.dll")
-	if _, err := os.Stat(path); err != nil {
-		errors.LogDebug(ctx, "Decoy222: no WinDivert.dll next to xray, using the TransmitFile method instead")
-		return false
-	}
-	// no arm64 driver, and the UINT64 arguments take two slots on 386
-	if runtime.GOARCH != "amd64" {
-		errors.LogWarning(ctx, "Decoy222: WinDivert works only with 64-bit x86 xray, using the TransmitFile method instead")
+	// the embedded drivers: no arm64 one
+	if runtime.GOARCH != "amd64" && runtime.GOARCH != "386" {
+		errors.LogDebug(ctx, "Decoy222: no WinDivert driver for ", runtime.GOARCH, ", using the TransmitFile method instead")
 		return false
 	}
 	if !windows.GetCurrentProcessToken().IsElevated() {
-		errors.LogWarning(ctx, "Decoy222: WinDivert needs xray to run as administrator, using the TransmitFile method instead")
+		errors.LogDebug(ctx, "Decoy222: WinDivert needs xray to run as administrator, using the TransmitFile method instead")
 		return false
 	}
-	dll := windows.NewLazyDLL(path)
-	divertOpen, divertRecv, divertInject = dll.NewProc("WinDivertOpen"), dll.NewProc("WinDivertRecv"), dll.NewProc("WinDivertSend")
-	divertClose, divertShutdown, divertChecksums = dll.NewProc("WinDivertClose"), dll.NewProc("WinDivertShutdown"), dll.NewProc("WinDivertHelperCalcChecksums")
-	for _, p := range []*windows.LazyProc{divertOpen, divertRecv, divertInject, divertClose, divertShutdown, divertChecksums} {
-		if err := p.Find(); err != nil {
-			errors.LogWarning(ctx, "Decoy222: WinDivert.dll did not load (", err, "), using the TransmitFile method instead")
-			return false
-		}
-	}
 	// matches nothing: only loads the driver
-	h, err := openDivert("false")
+	h, err := openDivert(windivert.RejectAll())
 	if err != nil {
 		errors.LogWarning(ctx, "Decoy222: WinDivert did not start (", err, "), using the TransmitFile method instead")
 		return false
 	}
-	divertClose.Call(h)
-	errors.LogInfo(ctx, "Decoy222: using WinDivert")
+	h.Close()
+	errors.LogInfo(ctx, "Decoy222: using WinDivert ", windivert.AssetVersion)
 	return true
 })
 
-func openDivert(filter string) (uintptr, error) {
-	f, err := windows.BytePtrFromString(filter)
-	if err != nil {
-		return 0, err
-	}
-	h, _, e := divertOpen.Call(uintptr(unsafe.Pointer(f)), 0, 0, 0)
-	if windows.Handle(h) != windows.InvalidHandle {
+func openDivert(f *windivert.Filter) (*windivert.Handle, error) {
+	h, err := windivert.Open(f)
+	if err == nil {
 		return h, nil
 	}
-	if code, ok := e.(windows.Errno); ok && divertErrors[code] != "" {
-		return 0, fmt.Errorf("%s", divertErrors[code])
+	for code, why := range divertErrors {
+		if goerrors.Is(err, code) {
+			return nil, fmt.Errorf("%s: %w", why, err)
+		}
 	}
-	return 0, e
+	return nil, err
 }
 
 type divertPacket struct {
 	data    []byte
-	addr    [80]byte
+	addr    windivert.Address
 	ip, tcp int
 	// where its payload starts in the bytes written
 	at int
 }
 
-func (p *divertPacket) inject(h uintptr) error {
-	if ok, _, e := divertInject.Call(h, uintptr(unsafe.Pointer(&p.data[0])), uintptr(len(p.data)), 0, uintptr(unsafe.Pointer(&p.addr[0]))); ok == 0 {
-		return fmt.Errorf("WinDivertSend failed: %w", e)
+func (p *divertPacket) inject(h *windivert.Handle) error {
+	if err := h.Send(p.data, &p.addr); err != nil {
+		return fmt.Errorf("WinDivert send failed: %w", err)
 	}
 	return nil
 }
@@ -194,7 +169,9 @@ func (p *divertPacket) fake(payload []byte, shift uint32, drop decoyDrop) (*dive
 		}
 	}
 	out := &divertPacket{data: f, addr: p.addr}
-	divertChecksums.Call(uintptr(unsafe.Pointer(&f[0])), uintptr(len(f)), uintptr(unsafe.Pointer(&out.addr[0])), 0)
+	if !windivert.CalcChecksums(f, &out.addr) {
+		return nil, fmt.Errorf("no checksum for the decoy packet")
+	}
 	return out, nil
 }
 
@@ -205,15 +182,15 @@ func (c *decoyConn) divertSend(real, decoy []byte, drop decoyDrop) (queued bool,
 	if !ok {
 		return false, fmt.Errorf("no local TCP address")
 	}
-	family := "ip"
-	if c.ipv6 {
-		family = "ipv6"
-	}
-	h, err := openDivert(fmt.Sprintf("outbound and tcp.PayloadLength > 0 and %s.DstAddr == %s and tcp.DstPort == %d and tcp.SrcPort == %d", family, c.addr.IP, c.addr.Port, local.Port))
+	filter, err := windivert.OutboundTCPPayload(c.addr.AddrPort(), uint16(local.Port))
 	if err != nil {
 		return false, fmt.Errorf("WinDivert: %w", err)
 	}
-	defer divertClose.Call(h)
+	h, err := openDivert(filter)
+	if err != nil {
+		return false, fmt.Errorf("WinDivert: %w", err)
+	}
+	defer h.Close()
 	if _, err := c.Conn.Write(real); err != nil {
 		return true, err
 	}
@@ -222,12 +199,12 @@ func (c *decoyConn) divertSend(real, decoy []byte, drop decoyDrop) (queued bool,
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		buf := make([]byte, divertPacketMost)
+		buf := make([]byte, windivert.MTUMax)
 		var base uint32
 		for have < len(real) {
 			p := &divertPacket{}
-			var n uint32
-			if ok, _, _ := divertRecv.Call(h, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)), uintptr(unsafe.Pointer(&n)), uintptr(unsafe.Pointer(&p.addr[0]))); ok == 0 {
+			n, err := h.Recv(buf, &p.addr)
+			if err != nil {
 				return
 			}
 			p.data = append([]byte(nil), buf[:n]...)
@@ -248,7 +225,7 @@ func (c *decoyConn) divertSend(real, decoy []byte, drop decoyDrop) (queued bool,
 	case <-done:
 	case <-time.After(divertWait):
 	}
-	divertShutdown.Call(h, divertShutdownRecv)
+	_ = h.ShutdownRecv()
 	<-done
 	// from here the real bytes are on their way whatever happens to the decoy
 	if len(packets) == 0 {

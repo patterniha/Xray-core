@@ -125,7 +125,7 @@ func (c *decoyConn) spoof(p []byte, skip int, first bool) (int, error) {
 	if !ok {
 		why := "no way to drop the decoy is known"
 		if drop.kind == dropMD5 {
-			why = drop.String() + " needs WinDivert.dll next to xray and administrator rights"
+			why = drop.String() + " needs WinDivert, which needs xray to run as administrator (x86 builds only)"
 		}
 		return c.unchanged(p, why)
 	}

@@ -47,8 +47,8 @@ const dialModeSeparator = ";"
 // "Decoy222.[strict.][hello|swap|hex|get|post|embed.][1..255|ipopt|md5.]<name or hex>"
 // sends, before a TLS ClientHello, a decoy that reaches the middlebox but dies before the
 // server, and the real bytes follow. Linux, Android and Windows, no root (embed: any OS):
-// "Decoy222.chatgpt.com", "Decoy222.swap.17.chatgpt.com". md5 on Windows needs
-// WinDivert.dll next to xray and administrator rights.
+// "Decoy222.chatgpt.com", "Decoy222.swap.17.chatgpt.com". md5 on Windows needs xray to run
+// as administrator, which loads the WinDivert driver xray carries (x86 only).
 // Not with "oob" or "ttl", and not under a finalmask that splits the ClientHello (fragment).
 const (
 	oobDialModeName      = "oob"
