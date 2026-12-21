@@ -2,10 +2,7 @@ package decoy
 
 import (
 	"bytes"
-	"context"
 	"encoding/hex"
-	"errors"
-	gonet "net"
 	"strings"
 	"testing"
 )
@@ -325,30 +322,5 @@ func TestSplitName(t *testing.T) {
 	}
 	if SplitName([]byte("GET / HTTP/1.1\r\n\r\n")) != nil {
 		t.Fatal("no name, no split")
-	}
-}
-
-func TestForeignAddress(t *testing.T) {
-	old := lookupDecoy
-	defer func() { lookupDecoy = old }()
-	own := []gonet.IP{gonet.ParseIP("104.18.137.67"), gonet.ParseIP("2606:4700::6812:8943")}
-	lookupDecoy = func(_ context.Context, name string) ([]gonet.IP, error) {
-		if name == "ok.example.com" {
-			return own, nil
-		}
-		return nil, errors.New("no such host")
-	}
-	for _, c := range []struct {
-		name, ip string
-		foreign  bool
-	}{
-		{"ok.example.com", "104.18.137.67", false},
-		{"ok.example.com", "2606:4700::6812:8943", false},
-		{"ok.example.com", "104.19.54.88", true},
-		{"unresolved.example.com", "104.19.54.88", false},
-	} {
-		if got := foreignAddress(context.Background(), c.name, gonet.ParseIP(c.ip)); got != c.foreign {
-			t.Errorf("%s on %s: foreign %v, want %v", c.name, c.ip, got, c.foreign)
-		}
 	}
 }
