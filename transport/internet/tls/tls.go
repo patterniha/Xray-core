@@ -96,6 +96,10 @@ func (c *Config) HandshakeTimeout() time.Duration {
 	return time.Duration(c.TlsHandshakeTimeout) * time.Millisecond
 }
 
+// handshakeTimeoutKey marks a context from HandshakeTimeoutContext, whose bound then
+// replaces Chrome's 30 s in UConn.HandshakeContext.
+type handshakeTimeoutKey struct{}
+
 // HandshakeTimeoutContext derives a context that bounds the TLS handshake to d when d > 0,
 // applying to both uTLS and native Go TLS (both honor context cancellation during the
 // handshake). The returned cancel is always safe to call.
@@ -103,29 +107,28 @@ func HandshakeTimeoutContext(ctx context.Context, d time.Duration) (context.Cont
 	if d <= 0 {
 		return ctx, func() {}
 	}
-	return context.WithTimeout(ctx, d)
+	return context.WithTimeout(context.WithValue(ctx, handshakeTimeoutKey{}, true), d)
 }
 
 type UConn struct {
 	*utls.UConn
-	suppressCloseNotify atomic.Bool
 }
 
 var _ Interface = (*UConn)(nil)
 
-func (c *UConn) SuppressCloseNotify() {
-	c.suppressCloseNotify.Store(true)
+// Chrome always closes the underlying transport directly without sending a close_notify.
+func (c *UConn) Close() error {
+	return c.NetConn().Close()
 }
 
-func (c *UConn) Close() error {
-	if c.suppressCloseNotify.Load() {
-		return c.Conn.NetConn().Close()
+func (c *UConn) HandshakeContext(ctx context.Context) error {
+	if ctx.Value(handshakeTimeoutKey{}) != nil { // bounded by tlsHandshakeTimeout instead
+		return c.UConn.HandshakeContext(ctx)
 	}
-	timer := time.AfterFunc(tlsCloseTimeout, func() {
-		c.Conn.NetConn().Close()
-	})
-	defer timer.Stop()
-	return c.Conn.Close()
+	// https://github.com/chromium/chromium/blob/94dd3627e9794fa2ad276da86422cf61f5cd4578/net/socket/tls_stream_attempt.h#L36-L37
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	return c.UConn.HandshakeContext(ctx)
 }
 
 func (c *UConn) HandshakeContextServerName(ctx context.Context) string {
@@ -283,8 +286,25 @@ func UClient(c net.Conn, config *tls.Config, fingerprint *utls.ClientHelloID) ne
 	return &UConn{UConn: utlsConn}
 }
 
-func GeneraticUClient(c net.Conn, config *tls.Config) *utls.UConn {
-	return utls.UClient(c, copyConfig(config), utls.HelloChrome_Auto)
+// ChromeClient completes a Chrome uTLS handshake and closes c on failure.
+func ChromeClient(ctx context.Context, c net.Conn, config *tls.Config) (*UConn, error) {
+	conn := UClient(c, config, &utls.HelloChrome_Auto).(*UConn)
+	if err := conn.HandshakeContext(ctx); err != nil {
+		c.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
+// ChromeClient120 is ChromeClient with HelloChrome_120, whose ClientHello has no
+// post-quantum key share and fits in one packet.
+func ChromeClient120(ctx context.Context, c net.Conn, config *tls.Config) (*UConn, error) {
+	conn := UClient(c, config, &utls.HelloChrome_120).(*UConn)
+	if err := conn.HandshakeContext(ctx); err != nil {
+		c.Close()
+		return nil, err
+	}
+	return conn, nil
 }
 
 // globalUTLSSessionCache is the uTLS-native client session cache (utls.ClientSessionCache
@@ -293,6 +313,7 @@ var globalUTLSSessionCache = utls.NewLRUClientSessionCache(128)
 
 func copyConfig(c *tls.Config) *utls.Config {
 	config := &utls.Config{
+		DynamicRecordSizingDisabled:    true,
 		Rand:                           c.Rand,
 		RootCAs:                        c.RootCAs,
 		ServerName:                     c.ServerName,
@@ -301,10 +322,12 @@ func copyConfig(c *tls.Config) *utls.Config {
 		KeyLogWriter:                   c.KeyLogWriter,
 		EncryptedClientHelloConfigList: c.EncryptedClientHelloConfigList,
 		NextProtos:                     c.NextProtos,
-		ClientSessionCache:             globalUTLSSessionCache,
 		SessionTicketsDisabled:         c.SessionTicketsDisabled,
-		AlwaysIncludePSK:               !c.SessionTicketsDisabled,
 		OmitEmptyPsk:                   true,
+	}
+	if c.ClientSessionCache != nil { // as in crypto/tls, no session cache means no resumption
+		config.ClientSessionCache = globalUTLSSessionCache
+		config.AlwaysIncludePSK = !c.SessionTicketsDisabled
 	}
 	if c.GetClientCertificate != nil {
 		config.GetClientCertificate = func(info *utls.CertificateRequestInfo) (*utls.Certificate, error) {

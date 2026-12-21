@@ -15,7 +15,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	utls "github.com/refraction-networking/utls"
 	"github.com/xtls/xray-core/common/crypto"
 	"github.com/xtls/xray-core/common/session"
 	"golang.org/x/net/http2"
@@ -197,10 +196,6 @@ func dnsQuery(server string, domain string, sockopt *internet.SocketConfig) ([]b
 			return nil, 0, err
 		}
 		var client *http.Client
-		fingerprint := utls.HelloChrome_Auto
-		if oneConn {
-			fingerprint = utls.HelloChrome_120 // smaller ClientHello: no post-quantum key share
-		}
 		// All traffic sent by core should via xray's internet.DialSystem
 		// This involves the behavior of some Android VPN GUI clients
 		newTransport := func() *http2.Transport {
@@ -228,11 +223,10 @@ func dnsQuery(server string, domain string, sockopt *internet.SocketConfig) ([]b
 					}
 
 					if !h2c {
-						conn = utls.UClient(conn, &utls.Config{ServerName: host}, fingerprint)
-						if err := conn.(*utls.UConn).HandshakeContext(ctx); err != nil {
-							conn.Close()
-							return nil, err
+						if oneConn {
+							return ChromeClient120(ctx, conn, &tls.Config{ServerName: host})
 						}
+						return ChromeClient(ctx, conn, &tls.Config{ServerName: host})
 					}
 					return conn, nil
 				},

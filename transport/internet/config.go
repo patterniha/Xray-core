@@ -1,6 +1,7 @@
 package internet
 
 import (
+	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/serial"
@@ -8,10 +9,10 @@ import (
 
 type ConfigCreator func() interface{}
 
-// Transport groups the configuration, dialer, and optional listener for a protocol.
+// Transport groups the configuration, dialer constructor, and optional listener for a protocol.
 type Transport struct {
 	NewConfig ConfigCreator
-	Dial      DialFunc
+	NewDialer NewDialerFunc
 	Listen    ListenFunc
 }
 
@@ -46,16 +47,26 @@ func (c *TransportConfig) GetTypedSettings() (interface{}, error) {
 	return c.Settings.GetInstance()
 }
 
+func normalizeProtocolName(name string) string {
+	switch name {
+	case "", "tcp":
+		return "raw"
+	case "splithttp":
+		return "xhttp"
+	default:
+		return name
+	}
+}
+
 func (c *TransportConfig) GetUnifiedProtocolName() string {
-	return c.ProtocolName
+	return normalizeProtocolName(c.ProtocolName)
 }
 
 func (c *StreamConfig) GetEffectiveProtocol() string {
-	if c == nil || len(c.ProtocolName) == 0 {
-		return "tcp"
+	if c == nil {
+		return "raw"
 	}
-
-	return c.ProtocolName
+	return normalizeProtocolName(c.ProtocolName)
 }
 
 func (c *StreamConfig) GetEffectiveTransportSettings() (interface{}, error) {
@@ -140,4 +151,120 @@ func (s DomainStrategy) GetDynamicStrategy(addrFamily net.AddressFamily) DomainS
 	default:
 	}
 	return s
+}
+
+// MemoryStreamConfig is a parsed form of StreamConfig. It is used to reduce the number of Protobuf parses.
+type MemoryStreamConfig struct {
+	FinalMask
+
+	Destination      *net.Destination
+	ProtocolName     string
+	ProtocolSettings interface{}
+	SecurityType     string
+	SecuritySettings interface{}
+	QuicParams       *QuicParams
+	DownloadSettings *MemoryStreamConfig
+}
+
+// ToMemoryStreamConfig converts a StreamConfig to MemoryStreamConfig. It returns a default non-nil MemoryStreamConfig for nil input.
+func ToMemoryStreamConfig(s *StreamConfig) (*MemoryStreamConfig, error) {
+	ets, err := s.GetEffectiveTransportSettings()
+	if err != nil {
+		return nil, err
+	}
+
+	mss := &MemoryStreamConfig{
+		ProtocolName:     s.GetEffectiveProtocol(),
+		ProtocolSettings: ets,
+	}
+
+	if s != nil {
+		if s.Address != nil {
+			mss.Destination = &net.Destination{
+				Address: s.Address.AsAddress(),
+				Port:    net.Port(s.Port),
+				Network: net.Network_TCP,
+			}
+		}
+		mss.SocketSettings = s.SocketSettings
+	}
+
+	if s != nil && s.HasSecuritySettings() {
+		ess, err := s.GetEffectiveSecuritySettings()
+		if err != nil {
+			return nil, err
+		}
+		mss.SecurityType = s.SecurityType
+		mss.SecuritySettings = ess
+	}
+
+	var tcpMasks []TCPMask
+	var udpMasks []UDPMask
+	if s != nil {
+		for i := range s.Tcpmasks {
+			instance := common.Must2(s.Tcpmasks[i].GetInstance())
+			tcpMasks = append(tcpMasks, instance.(TCPMask))
+		}
+		for i := range s.Udpmasks {
+			instance := common.Must2(s.Udpmasks[i].GetInstance())
+			udpMasks = append(udpMasks, instance.(UDPMask))
+		}
+	}
+	mss.FinalMask = NewFinalMask(tcpMasks, udpMasks, mss.SocketSettings)
+	if s != nil && (len(s.Tcp4Masks) != 0 || len(s.Tcp6Masks) != 0 ||
+		len(s.Udp4Masks) != 0 || len(s.Udp6Masks) != 0) {
+		buildTCP := func(src []*serial.TypedMessage) []TCPMask {
+			var out []TCPMask
+			for i := range src {
+				out = append(out, common.Must2(src[i].GetInstance()).(TCPMask))
+			}
+			return out
+		}
+		buildUDP := func(src []*serial.TypedMessage) []UDPMask {
+			var out []UDPMask
+			for i := range src {
+				out = append(out, common.Must2(src[i].GetInstance()).(UDPMask))
+			}
+			return out
+		}
+		tcp4Masks := buildTCP(s.Tcp4Masks)
+		tcp6Masks := buildTCP(s.Tcp6Masks)
+		udp4Masks := buildUDP(s.Udp4Masks)
+		udp6Masks := buildUDP(s.Udp6Masks)
+
+		// Family lists are applied only after a dial-first (to learn the family),
+		// so a dial-controlling mask (HandleDial, e.g. udphop/xicmp) has nothing
+		// to dial there.
+		hasHandleDial := func(m interface{}) bool {
+			_, ok := m.(interface{ HandleDial() })
+			return ok
+		}
+		for _, m := range tcp4Masks {
+			if hasHandleDial(m) {
+				return nil, errors.New(`finalmask: a dial-controlling mask can't be used in "tcp4"`)
+			}
+		}
+		for _, m := range tcp6Masks {
+			if hasHandleDial(m) {
+				return nil, errors.New(`finalmask: a dial-controlling mask can't be used in "tcp6"`)
+			}
+		}
+		for _, m := range udp4Masks {
+			if hasHandleDial(m) {
+				return nil, errors.New(`finalmask: a dial-controlling mask (e.g. udphop/xicmp) can't be used in "udp4"`)
+			}
+		}
+		for _, m := range udp6Masks {
+			if hasHandleDial(m) {
+				return nil, errors.New(`finalmask: a dial-controlling mask (e.g. udphop/xicmp) can't be used in "udp6"`)
+			}
+		}
+		mss.FinalMask.SetFamilyMasks(tcp4Masks, tcp6Masks, udp4Masks, udp6Masks)
+	}
+
+	if s != nil && s.QuicParams != nil {
+		mss.QuicParams = s.QuicParams
+	}
+
+	return mss, nil
 }

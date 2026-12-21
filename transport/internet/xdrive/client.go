@@ -191,13 +191,10 @@ func serviceDial[T any](owner context.Context, settings *internet.MemoryStreamCo
 			target.Address, target.Port = front.Address, cmp.Or(front.Port, host.Port)
 		}
 		var conn net.Conn
-		switch mask := settings.FinalMask; {
-		case mask == nil:
-			conn, err = internet.DialSystem(ctx, target, settings.SocketSettings)
-		case target.Network == net.Network_UDP:
-			conn, err = mask.DialUDP(ctx, target)
-		default:
-			conn, err = mask.DialTCP(ctx, target)
+		if target.Network == net.Network_UDP {
+			conn, err = settings.FinalMask.DialUDP(ctx, target)
+		} else {
+			conn, err = settings.FinalMask.DialTCP(ctx, target)
 		}
 		if err != nil {
 			return zero, errors.New("failed to dial to dest").Base(err)
@@ -230,7 +227,7 @@ func newServiceClient(connCtx context.Context, h1Hosts *sync.Map, streamSettings
 			if tlsConfig.GetTlsHandshakeTimeout() > 0 {
 				hto = tlsConfig.HandshakeTimeout()
 			}
-			ctx, cancel := context.WithTimeout(ctx, hto)
+			ctx, cancel := tls.HandshakeTimeoutContext(ctx, hto)
 			defer cancel()
 			if err := tlsConn.HandshakeContext(ctx); err != nil {
 				conn.Close()

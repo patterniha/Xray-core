@@ -20,6 +20,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	xerrors "github.com/xtls/xray-core/common/errors"
 )
 
 const (
@@ -341,6 +343,55 @@ func (c *yggdrasilConfig) hasJoined(ctx context.Context, client *http.Client, us
 	return &profile, nil
 }
 
+// yggdrasilAllowFromConfig builds the UUID allow list the server enforces after
+// a Yggdrasil login. An absent or empty list disables the check, which keeps the
+// API open to every player it verifies; a non-empty list is a strict allow
+// list, matched on the UUID only because that is the stable identity, and the
+// name travels with the entry for logs.
+func yggdrasilAllowFromConfig(entries []*YggdrasilAllow) (map[UUID]string, error) {
+	if len(entries) == 0 {
+		return nil, nil
+	}
+
+	allow := make(map[UUID]string, len(entries))
+	for _, entry := range entries {
+		if len(entry.GetUuid()) != len(UUID{}) {
+			return nil, fmt.Errorf("bad allow list UUID length: %d", len(entry.GetUuid()))
+		}
+		var id UUID
+		copy(id[:], entry.GetUuid())
+		if _, exists := allow[id]; exists {
+			continue
+		}
+		allow[id] = entry.GetName()
+	}
+	return allow, nil
+}
+
+// yggdrasilAllows applies the optional allow list to a verified player. Like
+// vanilla's PlayerList.canPlayerLogin this runs after the session is verified
+// and before Login Finished, so a player who is not listed never learns whether
+// the server uses a whitelist without first proving who they are.
+func (c *serverConn) yggdrasilAllows(profile loginProfile) bool {
+	if len(c.yggdrasilAllow) == 0 {
+		return true
+	}
+	_, allowed := c.yggdrasilAllow[profile.UUID]
+	return allowed
+}
+
+// logYggdrasilNotAllowed records a whitelist rejection with the same identity
+// vanilla logs for a disconnected player, name and UUID, so an operator can
+// find the account.
+func logYggdrasilNotAllowed(profile loginProfile) {
+	xerrors.LogInfo(context.Background(), "XMC: player ", profile.Username, " (", formatMinecraftUUID(profile.UUID), ") passed Yggdrasil login but is not in the allow list")
+}
+
+// formatMinecraftUUID renders the canonical hyphenated form for logs.
+func formatMinecraftUUID(id UUID) string {
+	return fmt.Sprintf("%x-%x-%x-%x-%x", id[0:4], id[4:6], id[6:8], id[8:10], id[10:16])
+}
+
 type yggdrasilMetadata struct {
 	SignaturePublicKey string `json:"signaturePublickey"`
 }
@@ -598,7 +649,7 @@ func (a *yggdrasilAuth) join(ctx context.Context, serverID string) (yggdrasilTok
 
 // verifyLoginProfile validates the signature of the signed textures property
 // returned in Login Success, like a vanilla Minecraft client does.
-func (a *yggdrasilAuth) verifyLoginProfile(profile loginProfile) error {
+func (a *yggdrasilAuth) verifyLoginProfile(ctx context.Context, profile loginProfile) error {
 	textures, found := profile.textures()
 	if !found {
 		return fmt.Errorf("login success has no textures property")
@@ -607,7 +658,7 @@ func (a *yggdrasilAuth) verifyLoginProfile(profile loginProfile) error {
 		return fmt.Errorf("textures property is not signed")
 	}
 
-	key, err := a.signaturePublicKey()
+	key, err := a.signaturePublicKey(ctx)
 	if err == nil {
 		if verifyErr := verifyYggdrasilProperty(key, textures.Value, textures.Signature); verifyErr == nil {
 			return nil
@@ -615,7 +666,7 @@ func (a *yggdrasilAuth) verifyLoginProfile(profile loginProfile) error {
 	}
 
 	// The API may have rotated its key pair, so fetch it again and retry once.
-	key, refreshErr := a.refreshSignaturePublicKey()
+	key, refreshErr := a.refreshSignaturePublicKey(ctx)
 	if refreshErr != nil {
 		if err != nil {
 			return fmt.Errorf("fetch texture signature key: %w", err)
@@ -628,14 +679,14 @@ func (a *yggdrasilAuth) verifyLoginProfile(profile loginProfile) error {
 	return nil
 }
 
-func (a *yggdrasilAuth) signaturePublicKey() (*rsa.PublicKey, error) {
+func (a *yggdrasilAuth) signaturePublicKey(ctx context.Context) (*rsa.PublicKey, error) {
 	a.keyMu.Lock()
 	defer a.keyMu.Unlock()
 
 	if a.signatureKey != nil {
 		return a.signatureKey, nil
 	}
-	key, err := a.fetchSignaturePublicKeyLocked()
+	key, err := a.fetchSignaturePublicKeyLocked(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -643,11 +694,11 @@ func (a *yggdrasilAuth) signaturePublicKey() (*rsa.PublicKey, error) {
 	return key, nil
 }
 
-func (a *yggdrasilAuth) refreshSignaturePublicKey() (*rsa.PublicKey, error) {
+func (a *yggdrasilAuth) refreshSignaturePublicKey(ctx context.Context) (*rsa.PublicKey, error) {
 	a.keyMu.Lock()
 	defer a.keyMu.Unlock()
 
-	key, err := a.fetchSignaturePublicKeyLocked()
+	key, err := a.fetchSignaturePublicKeyLocked(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -655,8 +706,8 @@ func (a *yggdrasilAuth) refreshSignaturePublicKey() (*rsa.PublicKey, error) {
 	return key, nil
 }
 
-func (a *yggdrasilAuth) fetchSignaturePublicKeyLocked() (*rsa.PublicKey, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), yggdrasilRequestTimeout)
+func (a *yggdrasilAuth) fetchSignaturePublicKeyLocked(ctx context.Context) (*rsa.PublicKey, error) {
+	ctx, cancel := context.WithTimeout(ctx, yggdrasilRequestTimeout)
 	defer cancel()
 
 	metadata, err := a.config.metadata(ctx, a.client)

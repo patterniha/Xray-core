@@ -1,10 +1,11 @@
 package merge
 
 import (
+	"context"
 	"time"
 
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/transport/internet/finalmask"
+	"github.com/xtls/xray-core/transport/internet"
 )
 
 const (
@@ -12,7 +13,7 @@ const (
 	defaultMaxBytes = 16384
 )
 
-func (c *Config) WrapConnClient(conn net.Conn, dest *net.Destination, dialer *finalmask.Dialer) (net.Conn, error) {
+func (c *Config) WrapConnClient(_ context.Context, conn net.Conn, dest *net.Destination, dialer *internet.MaskDialer) (net.Conn, error) {
 	delayMs := c.DelayMs
 	if delayMs <= 0 {
 		delayMs = defaultDelayMs
@@ -24,7 +25,7 @@ func (c *Config) WrapConnClient(conn net.Conn, dest *net.Destination, dialer *fi
 	return newMergeConn(conn, int(c.Times), maxBytes, time.Duration(delayMs)*time.Millisecond), nil
 }
 
-func (c *Config) WrapConnServer(conn net.Conn) (net.Conn, error) {
+func (c *Config) WrapConnServer(_ context.Context, conn net.Conn) (net.Conn, error) {
 	// Merge only shapes the client->server (outbound) write side; a server leaves it as is.
 	return conn, nil
 }

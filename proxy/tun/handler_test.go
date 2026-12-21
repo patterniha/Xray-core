@@ -10,10 +10,11 @@ import (
 
 	"github.com/xtls/xray-core/app/dns/localdns"
 	"github.com/xtls/xray-core/app/policy"
+	proxyman "github.com/xtls/xray-core/app/proxyman/inbound"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/proxy"
+	"github.com/xtls/xray-core/core/runtime"
 )
 
 type testCounter struct {
@@ -99,6 +100,57 @@ func (d *testDispatcher) DispatchLink(ctx context.Context, dest xnet.Destination
 	buf.ReleaseMulti(mb)
 
 	return link.Writer.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes(d.writePayload)})
+}
+
+func TestHandlerFlowAdmission(t *testing.T) {
+	dest := xnet.TCPDestination(xnet.LocalHostIP, 443)
+	run := func(h *Handler, wantDispatched bool) (xnet.Destination, xnet.Destination) {
+		t.Helper()
+		conn := &closableConn{testConn: newTestConn([]byte("hi"))}
+		dispatcher := &testDispatcher{writePayload: []byte("ok")}
+		h.dispatcher = dispatcher
+		h.HandleConnection(conn, dest)
+		if dispatched := atomic.LoadInt32(&dispatcher.readBytes) > 0; dispatched != wantDispatched {
+			t.Fatalf("dispatched=%v, want %v", dispatched, wantDispatched)
+		}
+		if got := atomic.LoadInt32(&conn.closed); got != 1 {
+			t.Fatalf("connection closed %d times, want 1", got)
+		}
+		return xnet.DestinationFromAddr(conn.RemoteAddr()), dest
+	}
+
+	h1 := &Handler{ctx: t.Context(), config: &Config{}}
+	h2 := &Handler{ctx: t.Context(), config: &Config{}}
+
+	run(h1, true)
+
+	var allowed bool
+	var calls int
+	var gotSrc, gotDst xnet.Destination
+	h1.SetFlowAdmission(func(src, dst xnet.Destination) bool {
+		calls++
+		gotSrc, gotDst = src, dst
+		return allowed
+	})
+	for i, allow := range []bool{false, true, false} {
+		allowed = allow
+		wantSrc, wantDst := run(h1, allow)
+		if calls != i+1 {
+			t.Fatalf("callback calls=%d, want %d", calls, i+1)
+		}
+		if gotSrc != wantSrc || gotDst != wantDst {
+			t.Fatalf("admit got (%v, %v), want (%v, %v)", gotSrc, gotDst, wantSrc, wantDst)
+		}
+	}
+
+	// Hook on h1 must not affect another TUN handler instance.
+	run(h2, true)
+	if calls != 3 {
+		t.Fatalf("h1 callback invoked for h2: calls=%d, want 3", calls)
+	}
+
+	h1.SetFlowAdmission(nil)
+	run(h1, true)
 }
 
 // closableConn is a connection that is its own writer, as the ones of the stack are
@@ -212,21 +264,19 @@ func TestHandlerCloseCancelsDispatches(t *testing.T) {
 }
 
 func TestInitRetainsDNSDependenciesForStartup(t *testing.T) {
-	parent, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
+	instance := runtime.NewInstance(t.Context())
+	t.Cleanup(func() { _ = instance.Close() })
+	instance.Policy = new(policy.Instance)
 	client := localdns.New()
-	handler := new(Handler)
-	if err := handler.Init(parent, proxy.Dependencies{Policy: new(policy.Instance), DNS: client}); err != nil {
+	instance.DNS = client
+
+	ctx := proxyman.ContextWithHandler(instance.Ctx, new(proxyman.AlwaysOnInboundHandler))
+	handler, err := New(ctx, new(Config))
+	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(handler.cancel)
-	cancel()
-
-	if err := handler.ctx.Err(); err != nil {
-		t.Fatalf("handler context followed factory cancellation: %v", err)
-	}
-	if got := proxy.DependenciesFromContext(handler.ctx).DNS; got != client {
+	if got := runtime.MustFromContext(handler.ctx).DNS; got != client {
 		t.Fatalf("startup DNS client = %v, want %v", got, client)
 	}
 }

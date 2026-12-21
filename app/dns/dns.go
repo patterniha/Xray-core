@@ -9,16 +9,20 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/xtls/xray-core/app/dns/types"
+	dns "github.com/xtls/xray-core/app/dns/types"
 	"github.com/xtls/xray-core/app/routing"
+	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/utils"
+	"golang.org/x/net/dns/dnsmessage"
 )
 
-// DNS is a DNS rely server.
+type dnsKey struct{}
+
+// DNS resolves queries using the configured name servers.
 type DNS struct {
 	sync.Mutex
 	disableFallback         bool
@@ -29,6 +33,7 @@ type DNS struct {
 	hosts                   *StaticHosts
 	clients                 []*Client
 	ctx                     context.Context
+	cancel                  context.CancelFunc
 	domainMatcher           geodata.DomainMatcher
 	matcherInfos            []*DomainMatcherInfo
 	checkSystem             bool
@@ -178,11 +183,10 @@ func New(ctx context.Context, config *Config, dispatcher routing.Dispatcher, fak
 		}
 	}
 
-	return &DNS{
+	s := &DNS{
 		hosts:                   hosts,
 		ipOption:                &ipOption,
 		clients:                 clients,
-		ctx:                     ctx,
 		domainMatcher:           domainMatcher,
 		matcherInfos:            matcherInfos,
 		disableFallback:         config.DisableFallback,
@@ -191,7 +195,9 @@ func New(ctx context.Context, config *Config, dispatcher routing.Dispatcher, fak
 		skipHostsWhenFakeEnable: config.SkipHostsWhenFakeEnable,
 		checkSystem:             checkSystem,
 		script:                  script,
-	}, nil
+	}
+	s.ctx, s.cancel = context.WithCancel(context.WithValue(ctx, dnsKey{}, s))
+	return s, nil
 }
 
 // Start implements common.Runnable.
@@ -206,6 +212,10 @@ func (s *DNS) Start() error {
 
 // Close implements common.Closable.
 func (s *DNS) Close() error {
+	s.cancel()
+	for _, client := range s.clients {
+		_ = common.Close(client.server)
+	}
 	if s.script != nil {
 		s.script.close()
 	}
@@ -259,7 +269,19 @@ func (s *DNS) lookupStaticHosts(domain string, option dns.IPOption) ([]net.Addre
 }
 
 // LookupIP implements dns.Client.
-func (s *DNS) LookupIP(domain string, option dns.IPOption) ([]net.IP, uint32, error) {
+func (s *DNS) LookupIP(ctx context.Context, domain string, option dns.IPOption) ([]net.IP, uint32, error) {
+	if ctx == nil {
+		ctx = s.ctx
+	} else {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(context.WithValue(ctx, dnsKey{}, s))
+		defer cancel()
+		defer context.AfterFunc(s.ctx, cancel)()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+
 	// Normalize the FQDN form query
 	domain = strings.TrimSuffix(domain, ".")
 	if domain == "" {
@@ -304,12 +326,12 @@ func (s *DNS) LookupIP(domain string, option dns.IPOption) ([]net.IP, uint32, er
 
 	// Name servers lookup
 	if s.script != nil {
-		return s.script.query(domain, option)
+		return s.script.query(ctx, domain, option)
 	}
 	if s.enableParallelQuery {
-		return s.parallelQuery(domain, option)
+		return s.parallelQuery(ctx, domain, option)
 	} else {
-		return s.serialQuery(domain, option)
+		return s.serialQuery(ctx, domain, option)
 	}
 }
 
@@ -385,58 +407,69 @@ func logDecision(ctx context.Context, domain string, domainRules []string, clien
 	}
 }
 
-func mergeQueryErrors(domain string, errs []error) error {
+func mergeQueryErrors(errs []error) error {
 	if len(errs) == 0 {
 		return dns.ErrEmptyResponse
 	}
-
-	var noRNF error
+	var result error
 	for _, err := range errs {
-		if go_errors.Is(err, errRecordNotFound) {
-			continue // server no response, ignore
-		} else if noRNF == nil {
-			noRNF = err
-		} else if !go_errors.Is(err, noRNF) {
-			return errors.New("returning nil for domain ", domain).Base(errors.Combine(errs...))
+		if err == errRecordNotFound {
+			continue
 		}
+		if err != dns.ErrEmptyResponse {
+			if rc, ok := err.(dns.RCodeError); !ok || rc == 0 {
+				// unknown upstream error
+				return dns.RCodeError(dnsmessage.RCodeServerFailure)
+			}
+		}
+		if result != nil && result != err {
+			return dns.RCodeError(dnsmessage.RCodeServerFailure)
+		}
+		result = err
 	}
-	if go_errors.Is(noRNF, dns.ErrEmptyResponse) {
-		return dns.ErrEmptyResponse
+
+	if result == nil {
+		return dns.RCodeError(dnsmessage.RCodeServerFailure)
 	}
-	if noRNF == nil {
-		noRNF = errRecordNotFound
-	}
-	return errors.New("returning nil for domain ", domain).Base(noRNF)
+	return result
 }
 
-func (s *DNS) serialQuery(domain string, option dns.IPOption) ([]net.IP, uint32, error) {
+func (s *DNS) serialQuery(ctx context.Context, domain string, option dns.IPOption) ([]net.IP, uint32, error) {
 	var errs []error
 	for _, client := range s.sortClients(domain) {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
+		}
 		if !option.FakeEnable && strings.EqualFold(client.Name(), "FakeDNS") {
-			errors.LogDebug(s.ctx, "skip DNS resolution for domain ", domain, " at server ", client.Name())
+			errors.LogDebug(ctx, "skip DNS resolution for domain ", domain, " at server ", client.Name())
 			continue
 		}
 
-		ips, ttl, err := client.QueryIP(s.ctx, domain, option)
+		ips, ttl, err := client.QueryIP(ctx, domain, option)
 
 		if len(ips) > 0 {
 			return ips, ttl, nil
 		}
+		if ctx.Err() != nil {
+			return nil, 0, ctx.Err()
+		}
 
-		errors.LogInfoInner(s.ctx, err, "failed to lookup ip for domain ", domain, " at server ", client.Name(), " in serial query mode")
+		errors.LogInfoInner(ctx, err, "failed to lookup ip for domain ", domain, " at server ", client.Name(), " in serial query mode")
 		if err == nil {
 			err = dns.ErrEmptyResponse
 		}
 		errs = append(errs, err)
 	}
-	return nil, 0, mergeQueryErrors(domain, errs)
+	return nil, 0, mergeQueryErrors(errs)
 }
 
-func (s *DNS) parallelQuery(domain string, option dns.IPOption) ([]net.IP, uint32, error) {
+func (s *DNS) parallelQuery(ctx context.Context, domain string, option dns.IPOption) ([]net.IP, uint32, error) {
 	var errs []error
 	clients := s.sortClients(domain)
 
-	resultsChan := asyncQueryAll(domain, option, clients, s.ctx)
+	queryCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	resultsChan := asyncQueryAll(domain, option, clients, queryCtx)
 
 	groups, groupOf := makeGroups( /*s.ctx,*/ clients)
 	results := make([]*queryResult, len(clients))
@@ -447,7 +480,12 @@ func (s *DNS) parallelQuery(domain string, option dns.IPOption) ([]net.IP, uint3
 
 	nextGroup := 0
 	for range clients {
-		result := <-resultsChan
+		var result queryResult
+		select {
+		case <-ctx.Done():
+			return nil, 0, ctx.Err()
+		case result = <-resultsChan:
+		}
 		results[result.index] = &result
 
 		gi := groupOf[result.index]
@@ -483,7 +521,7 @@ func (s *DNS) parallelQuery(domain string, option dns.IPOption) ([]net.IP, uint3
 		}
 	}
 
-	return nil, 0, mergeQueryErrors(domain, errs)
+	return nil, 0, mergeQueryErrors(errs)
 }
 
 type queryResult struct {
@@ -511,7 +549,7 @@ func asyncQueryAll(domain string, option dns.IPOption, clients []*Client, ctx co
 		go func(i int, c *Client) {
 			qctx := ctx
 			if !c.server.IsDisableCache() {
-				nctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.timeoutMs*2)
+				nctx, cancel := context.WithTimeout(ctx, c.timeoutMs*2)
 				qctx = nctx
 				defer cancel()
 			}

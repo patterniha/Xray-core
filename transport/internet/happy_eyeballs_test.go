@@ -22,7 +22,7 @@ type raceTestDNS struct {
 	ips []net.IP
 }
 
-func (d *raceTestDNS) LookupIP(domain string, _ dns.IPOption) ([]net.IP, uint32, error) {
+func (d *raceTestDNS) LookupIP(_ context.Context, domain string, _ dns.IPOption) ([]net.IP, uint32, error) {
 	if domain != raceTestDomain {
 		return nil, 0, dns.ErrEmptyResponse
 	}
