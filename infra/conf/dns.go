@@ -427,6 +427,17 @@ func readSystemHosts() ([]*dns.Config_HostMapping, error) {
 	}
 	defer file.Close()
 
+	if runtime.GOOS == "windows" {
+		icsFile, err := os.Open(hostsPath + ".ics")
+		if err == nil {
+			defer icsFile.Close()
+			return readSystemHostsFrom(io.MultiReader(file, strings.NewReader("\n"), icsFile))
+		}
+		if !os.IsNotExist(err) {
+			return nil, err
+		}
+	}
+
 	return readSystemHostsFrom(file)
 }
 
