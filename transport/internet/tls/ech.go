@@ -16,8 +16,8 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/common/crypto"
+	"github.com/xtls/xray-core/common/http2"
 	"github.com/xtls/xray-core/common/session"
-	"golang.org/x/net/http2"
 
 	"github.com/miekg/dns"
 	"github.com/xtls/xray-core/common/errors"
@@ -240,9 +240,11 @@ func dnsQuery(server string, domain string, sockopt *internet.SocketConfig) ([]b
 		} else {
 			serverKey := ECHCacheKey(server, "", sockopt)
 			if client, _ = clientForECHDOH.Load(serverKey); client == nil {
+				tr := newTransport()
+				tr.Browser = http2.Chromium
 				c := &http.Client{
 					Timeout:   30 * time.Second,
-					Transport: newTransport(),
+					Transport: tr,
 				}
 				client, _ = clientForECHDOH.LoadOrStore(serverKey, c)
 			}
