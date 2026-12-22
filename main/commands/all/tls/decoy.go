@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"regexp"
 	"strconv"
@@ -74,6 +75,9 @@ func executeDecoy(cmd *base.Command, args []string) {
 	}
 	if *decoyAddr == "" {
 		return
+	}
+	if _, err := netip.ParseAddrPort(*decoyAddr); err != nil {
+		base.Fatalf("-addr needs an <ip:port>, a domain is not looked up: %s", *decoyAddr)
 	}
 	conn, err := net.DialTimeout("tcp", *decoyAddr, 10*time.Second)
 	if err != nil {

@@ -97,7 +97,6 @@ func newDecoyConn(ctx context.Context, conn net.Conn, opt *decoyOption, controll
 	if opt.drop.kind == dropAuto {
 		c.key = ttlKey(conn.LocalAddr(), addr)
 	}
-	go warnForeignAddress(ctx, opt.decoy, addr.IP)
 	return c, nil
 }
 
