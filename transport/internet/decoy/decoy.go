@@ -100,17 +100,15 @@ type decoyOption struct {
 	hello  func(name string, below int) []byte
 	// Windows: TransmitFile even as administrator, no WinDivert
 	transmitFile bool
-	// how the real ClientHello is cut into TLS records, 1 to 4 as in cutWords, 0 is 4
-	cut int
+	// how the real ClientHello is cut into TLS records, a word of cutWords or "" for cut4
+	cut string
 	// the shortest decoy wanted, 0 for any
 	least int
 }
 
-var cutWords = [...]struct{ word, cuts string }{
-	{"cut1", "no first cut, name cut only when the name is in the first part"},
-	{"cut2", "no first cut, name cut always"},
-	{"cut3", "first cut, name cut only when the name comes after it"},
-	{"cut4", "first cut, name cut always"},
+var cutWords = map[string]string{
+	"cut3": "first cut, name cut only when the name comes after it",
+	"cut4": "first cut, name cut always",
 }
 
 type Option = decoyOption
@@ -132,21 +130,18 @@ func Parse(spec string) (*Option, bool) {
 		o.transmitFile = true
 		word, rest, _ = strings.Cut(rest, ".")
 	}
-	for i, c := range cutWords {
-		if word == c.word && strings.Contains(rest, ".") {
-			o.cut = i + 1
-			word, rest, _ = strings.Cut(rest, ".")
-			break
-		}
+	if cutWords[word] != "" && strings.Contains(rest, ".") {
+		o.cut = word
+		word, rest, _ = strings.Cut(rest, ".")
 	}
-	if (word == "hellostart" || word == "hostname") && strings.Contains(rest, ".") {
+	if (word == "cut1" || word == "cut2" || word == "hellostart" || word == "hostname") && strings.Contains(rest, ".") {
 		return nil, false
 	}
 	if m, ok := methodByWord(word); ok && (m == decoyHex || strings.Contains(rest, ".")) {
 		o.method = m
 		word, rest, _ = strings.Cut(rest, ".")
 	}
-	if o.cut != 0 && o.method != decoyHello && o.method != decoyHex {
+	if o.cut != "" && o.method != decoyHello && o.method != decoyHex {
 		return nil, false
 	}
 	name, explicitDrop := word, false
@@ -192,12 +187,7 @@ func (o *Option) Strict() bool { return o.strict }
 func (o *Option) TransmitFile() bool { return o.transmitFile }
 
 // Cuts is empty when the dialMode doesn't choose them.
-func (o *Option) Cuts() string {
-	if o.cut == 0 {
-		return ""
-	}
-	return cutWords[o.cut-1].cuts
-}
+func (o *Option) Cuts() string { return cutWords[o.cut] }
 
 func (o *Option) Method() string { return methods[o.method].word }
 
@@ -295,13 +285,9 @@ func (o *decoyOption) frame(data []byte, start, end, n int) []byte {
 	}
 	name, last := (start+end)/2, n-tlsRecordHeader
 	switch {
-	case o.cut == 1 && start >= n:
-		return tlsRecordSplit(data)
-	case o.cut == 1, o.cut == 2:
-		return tlsRecordSplit(data, name)
 	case start >= n:
 		return tlsRecordSplit(data, n, name)
-	case o.cut == 3, end > n:
+	case o.cut == "cut3", end > n:
 		return tlsRecordSplit(data, n)
 	case name >= last:
 		// the name ends with the decoy, no room for both: a cut before its extension moves the
