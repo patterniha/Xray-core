@@ -223,7 +223,7 @@ func EmbedDecoy(c net.Conn, u *utls.UConn) {
 		case interface {
 			SetDecoyHello(func(name string, below int) []byte)
 		}:
-			d.SetDecoyHello(func(name string, below int) []byte { return decoy.ClientHello(name, id, below) })
+			d.SetDecoyHello(func(name string, below int) []byte { return decoy.ClientHello(name, id, 0, below) })
 			return
 		case interface {
 			DecoyName() string
@@ -232,7 +232,7 @@ func EmbedDecoy(c net.Conn, u *utls.UConn) {
 			// BuildHandshakeState sets NextProtos to the fingerprint's ALPN, which WebsocketHandshakeContext reads.
 			config := *utils.AccessField[*utls.Config](u, "config")
 			defer func(protos []string) { config.NextProtos = protos }(config.NextProtos)
-			hello := decoy.ClientHello(d.DecoyName(), id, math.MaxInt)
+			hello := decoy.ClientHello(d.DecoyName(), id, 0, math.MaxInt)
 			if hello == nil || u.BuildHandshakeState() != nil {
 				return
 			}

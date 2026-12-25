@@ -24,7 +24,10 @@ const (
 	slotWait       = decoyAckWait + time.Second
 	sioTCPInfo     = 0xD8000027
 	ipOptions      = 1
+	ipUserMTU      = 76
 	tcpEstablished = 4
+	// IP_USER_MTU takes 576 or more, the headers of an IPv4 packet are 40 of them
+	shortestResend = 536
 )
 
 var (
@@ -33,6 +36,8 @@ var (
 	slots      = make(chan struct{}, 2)
 	slotWarned atomic.Int64
 	fileSerial atomic.Uint64
+	// this Windows did not go back to full packets after a short resend
+	keepResend atomic.Bool
 )
 
 // tcpInfo is TCP_INFO_v0 from mstcpip.h, Windows 10 1703 and later.
@@ -127,6 +132,10 @@ func newDecoyConn(ctx context.Context, conn net.Conn, opt *decoyOption, controll
 }
 
 func (c *decoyConn) spoof(p []byte, skip int, first bool) (int, error) {
+	divert := c.useDivert()
+	if !divert && !c.ipv6 {
+		c.opt.least = shortestResend
+	}
 	plan, ok := buildDecoyPlan(p[skip:], c.opt)
 	if !ok {
 		return c.unchanged(p, plan.why)
@@ -162,7 +171,6 @@ func (c *decoyConn) spoof(p []byte, skip int, first bool) (int, error) {
 			return sent + n, err
 		}
 	}
-	divert := c.useDivert()
 	if first {
 		// set before the send: the answer can arrive before it returns
 		c.drop, c.end, c.before, c.divert = drop, len(pre)+len(plan.real), before, divert
@@ -172,10 +180,11 @@ func (c *decoyConn) spoof(p []byte, skip int, first bool) (int, error) {
 	}
 	var queued bool
 	var err error
+	acked := make(chan struct{})
 	if divert {
 		queued, err = c.divertSend(plan.real, plan.decoy, drop)
 	} else {
-		queued, err = decoySend(c.ctx, c.raw, plan.real, plan.decoy, drop, c.ipv6)
+		queued, err = decoySend(c.ctx, c.raw, plan.real, plan.decoy, drop, c.ipv6, acked)
 	}
 	switch _, intact := err.(noDecoy); {
 	case err == nil:
@@ -209,8 +218,51 @@ func (c *decoyConn) spoof(p []byte, skip int, first bool) (int, error) {
 		if err != nil {
 			return min(sent+n, len(p)), err
 		}
+		if !divert && !c.ipv6 {
+			c.shortResend(len(plan.real), acked)
+		}
 	}
 	return len(p), nil
+}
+
+// shortResend makes Windows' resend of the first part as long as that part, n bytes: Windows
+// fills it up to a full packet with bytes that follow, which the server has. Packets stay that
+// short until the server has the first part. It needs Windows 10 2004 or later.
+func (c *decoyConn) shortResend(n int, acked <-chan struct{}) {
+	before := connInfo(c.raw)
+	if before == nil || n >= int(before.Mss) || keepResend.Load() {
+		return
+	}
+	mtu := max(n, shortestResend) + 40
+	if before.Timestamps {
+		mtu += 12
+	}
+	limited := false
+	_ = c.raw.Control(func(fd uintptr) {
+		h := windows.Handle(fd)
+		// a limit the user set stays, -1 is none
+		if old, err := windows.GetsockoptInt(h, windows.IPPROTO_IP, ipUserMTU); err == nil && old == -1 {
+			limited = windows.SetsockoptInt(h, windows.IPPROTO_IP, ipUserMTU, mtu) == nil
+		}
+	})
+	if !limited {
+		return
+	}
+	go func() {
+		<-acked
+		var after *tcpInfo
+		_ = c.raw.Control(func(fd uintptr) {
+			h := windows.Handle(fd)
+			_ = windows.SetsockoptInt(h, windows.IPPROTO_IP, ipUserMTU, -1)
+			// Windows works out the packet size again when the IP options are set, here to none
+			_ = windows.Setsockopt(h, windows.IPPROTO_IP, ipOptions, &ipOptionNops[0], 0)
+			after = handleInfo(h)
+		})
+		if after != nil && after.Mss < before.Mss {
+			keepResend.Store(true)
+			errors.LogWarning(c.ctx, "Decoy222: packets to ", c.addr, " stay at ", after.Mss, " bytes, later connections keep Windows' long resend")
+		}
+	}()
 }
 
 func (c *decoyConn) reportReached() {
@@ -386,20 +438,21 @@ func waitOut(h windows.Handle, before *tcpInfo, n uint64) bool {
 }
 
 // finish frees the slot once Windows is done with the file: at the ack of the resent bytes.
-func (t *decoyFile) finish(raw syscall.RawConn) {
+func (t *decoyFile) finish(raw syscall.RawConn, acked chan<- struct{}) {
 	if t.started {
 		if s, _ := windows.WaitForSingleObject(t.event, uint32(decoyAckWait/time.Millisecond)); s != windows.WAIT_OBJECT_0 {
 			_ = raw.Control(func(fd uintptr) { _ = windows.CancelIoEx(windows.Handle(fd), &t.ov) })
 			_, _ = windows.WaitForSingleObject(t.event, windows.INFINITE)
 		}
 	}
+	close(acked)
 	t.file.Close()
 	_ = windows.CloseHandle(t.event)
 	<-slots
 }
 
-// decoySend: queued false means nothing was sent.
-func decoySend(ctx context.Context, raw syscall.RawConn, real, decoy []byte, drop decoyDrop, ipv6 bool) (queued bool, err error) {
+// decoySend: queued false means nothing was sent. acked closes when the server has real.
+func decoySend(ctx context.Context, raw syscall.RawConn, real, decoy []byte, drop decoyDrop, ipv6 bool, acked chan<- struct{}) (queued bool, err error) {
 	if len(real) != len(decoy) || len(real) == 0 {
 		return false, fmt.Errorf("internal error, the decoy and the real bytes differ in length")
 	}
@@ -414,7 +467,7 @@ func decoySend(ctx context.Context, raw syscall.RawConn, real, decoy []byte, dro
 	if cerr := raw.Control(func(fd uintptr) { queued, err = t.send(windows.Handle(fd), real, drop, ipv6) }); cerr != nil {
 		err = cerr
 	}
-	go t.finish(raw)
+	go t.finish(raw, acked)
 	return queued, err
 }
 

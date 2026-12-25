@@ -99,6 +99,8 @@ type decoyOption struct {
 	hello  func(name string, below int) []byte
 	// Windows: TransmitFile even as administrator, no WinDivert
 	transmitFile bool
+	// the shortest decoy wanted, 0 for any
+	least int
 }
 
 type Option = decoyOption
@@ -262,7 +264,7 @@ func helloPlan(data []byte, start, end int, o *decoyOption) decoyPlan {
 	below := tlsRecordEnd(data)
 	// Chrome pads a shorter ClientHello to 517 bytes
 	if below > 517 {
-		decoy = ClientHello(o.decoy, utls.HelloChrome_120, below)
+		decoy = ClientHello(o.decoy, utls.HelloChrome_120, o.least, below)
 	}
 	if decoy == nil && o.hello != nil {
 		decoy = o.hello(o.decoy, below)
@@ -464,8 +466,8 @@ func tlsRecordSplit(data []byte, cuts ...int) []byte {
 }
 
 // ClientHello is a ClientHello of fingerprint id for name, shorter than below, preferably
-// one with name early enough to be in the first packet.
-func ClientHello(name string, id utls.ClientHelloID, below int) (fits []byte) {
+// one of at least least bytes with name early enough to be in the first packet.
+func ClientHello(name string, id utls.ClientHelloID, least, below int) (fits []byte) {
 	for range 24 {
 		u := utls.UClient(nil, &utls.Config{ServerName: name, InsecureSkipVerify: true}, id)
 		if u.BuildHandshakeState() != nil {
@@ -475,7 +477,7 @@ func ClientHello(name string, id utls.ClientHelloID, below int) (fits []byte) {
 		hello := append([]byte{0x16, 3, 1, byte(len(raw) >> 8), byte(len(raw))}, raw...)
 		if len(hello) < below {
 			fits = hello
-			if bytes.Index(hello, []byte(name)) < 1000 {
+			if len(hello) >= least && bytes.Index(hello, []byte(name)) < 1000 {
 				break
 			}
 		}
