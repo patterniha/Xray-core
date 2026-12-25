@@ -284,12 +284,11 @@ func swapPlan(data []byte, start, end int, o *decoyOption) decoyPlan {
 	return decoyPlan{real: framed[:recEnd], decoy: whole, tail: framed[recEnd:], how: "swap"}
 }
 
-// frame cuts the real ClientHello into TLS records for a decoy of n bytes: the first cut is
-// where the decoy ends, the name cut in the middle of the real name. Some filters read the
-// resend too, but not a ClientHello that goes on past the end of its record: either cut hides
-// a name in the first part. With the first cut the rest starts with a record header; when that
-// record goes on in a second packet, they read that packet as a list of extensions, and only
-// the name cut hides a name there.
+// frame cuts the real ClientHello into TLS records for a decoy of n bytes. The first cut is
+// where the decoy ends: some filters drop the connection unless a record header follows the
+// decoy's record. The name cut is in the middle of the real name: other filters read the later
+// packets too. They skip a ClientHello that goes on past the end of its record, as in the first
+// part, but when the rest needs a second packet, they read that one as a list of extensions.
 func (o *decoyOption) frame(data []byte, start, end, n int) []byte {
 	if n >= tlsRecordEnd(data) {
 		return nil
@@ -304,12 +303,13 @@ func (o *decoyOption) frame(data []byte, start, end, n int) []byte {
 		return tlsRecordSplit(data, n, name)
 	case o.cut == 3, end > n:
 		return tlsRecordSplit(data, n)
-	case name < last:
-		// the header of the name cut moves the rest on
-		return tlsRecordSplit(data, name, last)
+	case name >= last:
+		// the name ends with the decoy, no room for both: a cut before its extension moves the
+		// first cut into the name
+		name = start - sniNameAt
 	}
-	// the name ends where the decoy does, no room for both
-	return tlsRecordSplit(data, name)
+	// the header of the name cut moves the rest on
+	return tlsRecordSplit(data, name, last)
 }
 
 // helloPlan's decoy is Chrome 120's ClientHello: without a post-quantum key share it fits in
