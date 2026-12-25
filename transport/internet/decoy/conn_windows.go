@@ -52,6 +52,10 @@ func handleInfo(h windows.Handle) *tcpInfo {
 	if windows.WSAIoctl(h, sioTCPInfo, (*byte)(unsafe.Pointer(&version)), uint32(unsafe.Sizeof(version)), (*byte)(unsafe.Pointer(info)), uint32(unsafe.Sizeof(*info)), &n, nil, 0) != nil {
 		return nil
 	}
+	// 3 s stands for nothing measured, as after a lost SYN: every wait would follow it
+	if info.RttUs >= 3000000 {
+		info.RttUs = 200000
+	}
 	return info
 }
 
