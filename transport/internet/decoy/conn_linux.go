@@ -187,14 +187,6 @@ func (c *decoyConn) reportReached() {
 	}
 }
 
-func (c *decoyConn) autoTTL() int {
-	return ttls.decoyTTL(c.key, func() int {
-		hop := measureHop(c.ctx, c.raw, c.addr, c.ipv6, c.controllers)
-		errors.LogDebug(c.ctx, "Decoy222: hop ", hop, " for ", c.addr)
-		return hop
-	})
-}
-
 var md5Supported = sync.OnceValue(func() bool {
 	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
@@ -282,169 +274,43 @@ func (c *decoyConn) verdict(before, info *unix.TCPInfo) {
 	}
 }
 
-var hopSocketHook func(fd int)
-
-// probeFD lets the dialer controllers see a probe socket (Android: VPN protect).
-type probeFD int
-
-func (p probeFD) Control(f func(fd uintptr)) error { f(uintptr(p)); return nil }
-
-func (p probeFD) Read(func(fd uintptr) bool) error { return errors.New("a hop probe is not read") }
-
-func (p probeFD) Write(func(fd uintptr) bool) error { return errors.New("a hop probe is not written") }
-
-func MeasureHop(ctx context.Context, conn net.Conn) int {
-	sc, ok := conn.(syscall.Conn)
-	addr, isTCP := conn.RemoteAddr().(*net.TCPAddr)
-	if !ok || !isTCP {
-		return -1
-	}
-	raw, err := sc.SyscallConn()
-	if err != nil {
-		return -1
-	}
-	return measureHop(ctx, raw, addr, addr.IP.To4() == nil, nil)
-}
-
-type hopProbe struct {
-	ctx         context.Context
-	controllers []Controller
-	family      int
-	network     string
-	local, to   unix.Sockaddr
-	remote      string
-	mark        int
-	dev         string
-	ipv6        bool
-	wait        time.Duration
-}
-
-// measureHop returns the lowest TTL whose SYN completes, 0 when none does, -1 when the real
-// socket is closed already. The probes copy its mark, device and local IP to take its route.
-func measureHop(ctx context.Context, raw syscall.RawConn, remote *net.TCPAddr, ipv6 bool, controllers []Controller) int {
-	h := &hopProbe{ctx: ctx, controllers: controllers, remote: remote.String(), ipv6: ipv6, wait: hopWait}
-	var info *unix.TCPInfo
-	var err error
-	if cerr := raw.Control(func(fd uintptr) {
-		info, _ = unix.GetsockoptTCPInfo(int(fd), unix.IPPROTO_TCP, unix.TCP_INFO)
-		if h.mark, err = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_MARK); err == nil {
-			if h.dev, err = unix.GetsockoptString(int(fd), unix.SOL_SOCKET, unix.SO_BINDTODEVICE); err == nil {
-				h.local, err = unix.Getsockname(int(fd))
+// hopRoute returns the round trip time of the real socket and how to prepare a probe: it
+// gets the same mark and device.
+func hopRoute(ctx context.Context, raw syscall.RawConn, ipv6 bool) (rttUs uint32, prepare func(fd uintptr, ttl int) error, err error) {
+	var mark int
+	var dev string
+	var rerr error
+	err = raw.Control(func(fd uintptr) {
+		if info, _ := unix.GetsockoptTCPInfo(int(fd), unix.IPPROTO_TCP, unix.TCP_INFO); info != nil {
+			rttUs = info.Rtt
+		}
+		if mark, rerr = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_MARK); rerr == nil {
+			dev, rerr = unix.GetsockoptString(int(fd), unix.SOL_SOCKET, unix.SO_BINDTODEVICE)
+		}
+	})
+	var warn sync.Once
+	return rttUs, func(s uintptr, ttl int) error {
+		if rerr != nil {
+			return rerr
+		}
+		fd := int(s)
+		// a controller may have marked it already, and setting a mark needs CAP_NET_ADMIN
+		if got, _ := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_MARK); got != mark {
+			if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_MARK, mark); err != nil {
+				warn.Do(func() {
+					errors.LogWarning(ctx, "Decoy222: can't copy the socket mark ", mark, " to the hop probes (", err, "), set a fixed ttl")
+				})
+				return err
 			}
 		}
-	}); cerr != nil {
-		return -1
-	} else if err != nil {
-		return 0
-	}
-	switch sa := h.local.(type) {
-	case *unix.SockaddrInet4:
-		sa.Port = 0
-		to := &unix.SockaddrInet4{Port: remote.Port}
-		copy(to.Addr[:], remote.IP.To4())
-		h.family, h.network, h.to = unix.AF_INET, "tcp4", to
-	case *unix.SockaddrInet6:
-		sa.Port = 0
-		to := &unix.SockaddrInet6{Port: remote.Port}
-		copy(to.Addr[:], remote.IP.To16())
-		h.family, h.network, h.to = unix.AF_INET6, "tcp6", to
-	default:
-		return 0
-	}
-	// a probe completes one round trip after it left, and the handshake just measured that
-	if info != nil && info.Rtt > 0 {
-		h.wait = min(hopWait, 2*time.Duration(info.Rtt)*time.Microsecond+100*time.Millisecond)
-	}
-	return searchHop(h.round)
-}
-
-func (h *hopProbe) round(ttls []int) int {
-	fds := make([]int, 0, len(ttls))
-	defer func() {
-		for _, fd := range fds {
-			// linger 0: a reset, so no probe stays half open at the server or in TIME_WAIT
-			_ = unix.SetsockoptLinger(fd, unix.SOL_SOCKET, unix.SO_LINGER, &unix.Linger{Onoff: 1})
-			unix.Close(fd)
-		}
-	}()
-	for _, ttl := range ttls {
-		fd, err := unix.Socket(h.family, unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
-		if err != nil {
-			return 0
-		}
-		fds = append(fds, fd)
-		if err := h.connect(fd, ttl); err != nil && err != unix.EINPROGRESS {
-			return 0
-		}
-	}
-	return pollHop(fds, ttls, h.wait)
-}
-
-func (h *hopProbe) connect(fd, ttl int) error {
-	for _, ctl := range h.controllers {
-		if err := ctl(h.network, h.remote, probeFD(fd)); err != nil {
-			return err
-		}
-	}
-	// a controller may have marked it already, and setting a mark needs CAP_NET_ADMIN
-	if got, _ := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_MARK); got != h.mark {
-		if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_MARK, h.mark); err != nil {
-			errors.LogWarning(h.ctx, "Decoy222: can't copy the socket mark ", h.mark, " to the hop probes (", err, "), set a fixed ttl")
-			return err
-		}
-	}
-	if h.dev != "" {
-		if err := unix.BindToDevice(fd, h.dev); err != nil {
-			return err
-		}
-	}
-	if err := unix.Bind(fd, h.local); err != nil {
-		return err
-	}
-	level, opt := ttlSockopt(h.ipv6)
-	if err := unix.SetsockoptInt(fd, level, opt, ttl); err != nil {
-		return err
-	}
-	if hopSocketHook != nil {
-		hopSocketHook(fd)
-	}
-	return unix.Connect(fd, h.to)
-}
-
-func pollHop(fds, ttls []int, wait time.Duration) int {
-	polls := make([]unix.PollFd, len(fds))
-	for i, fd := range fds {
-		polls[i] = unix.PollFd{Fd: int32(fd), Events: unix.POLLOUT}
-	}
-	hop := 0
-	start := time.Now()
-	deadline := start.Add(wait)
-	for {
-		pending := false
-		for i, p := range polls {
-			pending = pending || p.Fd >= 0 && (hop == 0 || ttls[i] < hop)
-		}
-		left := time.Until(deadline)
-		if left <= 0 || !pending {
-			return hop
-		}
-		if _, err := unix.Poll(polls, int(left.Milliseconds())+1); err != nil && err != unix.EINTR {
-			return hop
-		}
-		for i := range polls {
-			p := &polls[i]
-			if p.Fd < 0 || p.Revents == 0 {
-				continue
+		if dev != "" {
+			if err := unix.BindToDevice(fd, dev); err != nil {
+				return err
 			}
-			if e, err := unix.GetsockoptInt(int(p.Fd), unix.SOL_SOCKET, unix.SO_ERROR); err == nil && e == 0 && (hop == 0 || ttls[i] < hop) {
-				if grace := max(hopGrace, time.Since(start)/4); hop == 0 && time.Until(deadline) > grace {
-					deadline = time.Now().Add(grace)
-				}
-				hop = ttls[i]
-			}
-			p.Fd = -1
 		}
-	}
+		level, opt := ttlSockopt(ipv6)
+		return unix.SetsockoptInt(fd, level, opt, ttl)
+	}, err
 }
 
 func setMD5(fd int, ip net.IP, key []byte) error {

@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	gonet "net"
 	"os"
 	"path/filepath"
 	"sync"
@@ -282,14 +281,6 @@ func (c *decoyConn) reportReached() {
 	}
 }
 
-func (c *decoyConn) autoTTL() int {
-	return ttls.decoyTTL(c.key, func() int {
-		hop := measureHop(c.ctx, c.raw, c.LocalAddr(), c.addr, c.ipv6, c.controllers)
-		errors.LogDebug(c.ctx, "Decoy222: hop ", hop, " for ", c.addr)
-		return hop
-	})
-}
-
 // noDecoy: the real bytes went out intact, only the decoy did not.
 type noDecoy string
 
@@ -487,99 +478,15 @@ func decoySend(ctx context.Context, raw syscall.RawConn, real, decoy []byte, dro
 	return queued, err
 }
 
-func MeasureHop(ctx context.Context, conn net.Conn) int {
-	sc, ok := conn.(syscall.Conn)
-	addr, isTCP := conn.RemoteAddr().(*net.TCPAddr)
-	if !ok || !isTCP {
-		return -1
-	}
-	raw, err := sc.SyscallConn()
-	if err != nil {
-		return -1
-	}
-	return measureHop(ctx, raw, conn.LocalAddr(), addr, addr.IP.To4() == nil, nil)
-}
-
-// measureHop returns the lowest TTL whose SYN completes, 0 when none does, -1 when the real
-// socket is closed already. The probes leave from its local IP to take its route.
-func measureHop(ctx context.Context, raw syscall.RawConn, local net.Addr, remote *net.TCPAddr, ipv6 bool, controllers []Controller) int {
-	var info *tcpInfo
-	if raw.Control(func(fd uintptr) { info = handleInfo(windows.Handle(fd)) }) != nil {
-		return -1
-	}
-	h := &hopProbe{ctx: context.WithoutCancel(ctx), controllers: controllers, remote: remote.String(), ipv6: ipv6, wait: hopWait}
-	if la, ok := local.(*net.TCPAddr); ok {
-		h.local = &gonet.TCPAddr{IP: la.IP, Zone: la.Zone}
-	}
-	// a probe completes one round trip after it left, and the handshake just measured that
-	if info != nil && info.RttUs > 0 {
-		h.wait = min(hopWait, 2*time.Duration(info.RttUs)*time.Microsecond+100*time.Millisecond)
-	}
-	return searchHop(h.round)
-}
-
-type hopProbe struct {
-	ctx         context.Context
-	controllers []Controller
-	remote      string
-	local       gonet.Addr
-	ipv6        bool
-	wait        time.Duration
-}
-
-func (h *hopProbe) dial(ctx context.Context, ttl int) bool {
-	d := gonet.Dialer{LocalAddr: h.local, Control: func(network, address string, rc syscall.RawConn) error {
-		for _, ctl := range h.controllers {
-			if err := ctl(network, address, rc); err != nil {
-				return err
-			}
+// hopRoute returns the round trip time of the real socket and how to prepare a probe.
+func hopRoute(_ context.Context, raw syscall.RawConn, ipv6 bool) (rttUs uint32, prepare func(fd uintptr, ttl int) error, err error) {
+	err = raw.Control(func(fd uintptr) {
+		if info := handleInfo(windows.Handle(fd)); info != nil {
+			rttUs = info.RttUs
 		}
-		level, opt := ttlSockopt(h.ipv6)
-		var err error
-		if cerr := rc.Control(func(fd uintptr) { err = windows.SetsockoptInt(windows.Handle(fd), level, opt, ttl) }); cerr != nil {
-			return cerr
-		}
-		return err
-	}}
-	conn, err := d.DialContext(ctx, "tcp", h.remote)
-	if err != nil {
-		return false
-	}
-	// linger 0: a reset, so no probe stays half open at the server or in TIME_WAIT
-	if tc, ok := conn.(*gonet.TCPConn); ok {
-		_ = tc.SetLinger(0)
-	}
-	conn.Close()
-	return true
-}
-
-func (h *hopProbe) round(ttls []int) int {
-	ctx, cancel := context.WithCancel(h.ctx)
-	defer cancel()
-	got := make(chan int, len(ttls))
-	for _, ttl := range ttls {
-		go func() {
-			if !h.dial(ctx, ttl) {
-				ttl = 0
-			}
-			got <- ttl
-		}()
-	}
-	hop := 0
-	start := time.Now()
-	deadline := start.Add(h.wait)
-	for range ttls {
-		select {
-		case ttl := <-got:
-			if ttl > 0 && (hop == 0 || ttl < hop) {
-				if grace := max(hopGrace, time.Since(start)/4); hop == 0 && time.Until(deadline) > grace {
-					deadline = time.Now().Add(grace)
-				}
-				hop = ttl
-			}
-		case <-time.After(time.Until(deadline)):
-			return hop
-		}
-	}
-	return hop
+	})
+	return rttUs, func(fd uintptr, ttl int) error {
+		level, opt := ttlSockopt(ipv6)
+		return windows.SetsockoptInt(windows.Handle(fd), level, opt, ttl)
+	}, err
 }

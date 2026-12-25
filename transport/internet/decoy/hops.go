@@ -19,11 +19,14 @@ const (
 	ttlFailLimit   = 2
 	ttlStrikeLimit = 2
 	ttlWait        = 4 * time.Second
+	// searches at a time: some lines drop the SYNs above a budget of about 150
+	ttlSearches = 6
 )
 
 type ttlEntry struct {
 	hop, margin, fails, strikes int
-	struck, guessed             bool
+	// guessed: taken from another server or only checked, not searched for
+	guessed bool
 	// bad: the decoy reached the server. gone: given up after decoys that got no answer
 	bad, gone [dropKinds]bool
 	at, until time.Time
@@ -38,11 +41,13 @@ func (e *ttlEntry) ttl() int {
 }
 
 type ttlCache struct {
-	mu   sync.Mutex
-	m    map[string]*ttlEntry
-	nets map[string]netHop
-	now  func() time.Time
-	wait time.Duration
+	mu sync.Mutex
+	m  map[string]*ttlEntry
+	// the last hop measured, for each network of servers and for each local address
+	nets  map[string]netHop
+	now   func() time.Time
+	wait  time.Duration
+	slots chan struct{}
 }
 
 type netHop struct {
@@ -50,22 +55,23 @@ type netHop struct {
 	at  time.Time
 }
 
-func netOf(key string) string {
+// netOf returns the local address and the network of the server.
+func netOf(key string) (local, network string) {
 	local, remote, found := strings.Cut(key, ">")
 	host, _, err := net.SplitHostPort(remote)
 	ip := net.ParseIP(host)
 	if !found || err != nil || ip == nil {
-		return ""
+		return local, ""
 	}
 	bits, size := 24, 32
 	if ip.To4() == nil {
 		bits, size = 48, 128
 	}
-	return local + ">" + ip.Mask(net.CIDRMask(bits, size)).String()
+	return local, local + ">" + ip.Mask(net.CIDRMask(bits, size)).String()
 }
 
 func newTTLCache() *ttlCache {
-	return &ttlCache{nets: map[string]netHop{}, m: map[string]*ttlEntry{}, now: time.Now, wait: ttlWait}
+	return &ttlCache{nets: map[string]netHop{}, m: map[string]*ttlEntry{}, now: time.Now, wait: ttlWait, slots: make(chan struct{}, ttlSearches)}
 }
 
 func ttlKey(local, remote net.Addr) string {
@@ -76,65 +82,109 @@ func ttlKey(local, remote net.Addr) string {
 	return ip + ">" + remote.String()
 }
 
-func (c *ttlCache) decoyTTL(key string, measure func() int) int {
+// decoyTTL returns the TTL for a decoy, 0 when none is known. measure gets the hop to expect, 0
+// when nothing tells.
+func (c *ttlCache) decoyTTL(key string, measure func(near int) int) int {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	e := c.m[key]
-	now := c.now()
-	if e != nil && e.busy != nil {
-		busy := e.busy
+	for e != nil && e.busy != nil {
+		busy, late := e.busy, false
 		c.mu.Unlock()
 		select {
 		case <-busy:
 		case <-time.After(c.wait):
-			return 0
+			late = true
 		}
 		c.mu.Lock()
-		defer c.mu.Unlock()
-		return e.ttl()
-	}
-	if e != nil && !now.After(e.until) {
-		defer c.mu.Unlock()
-		return e.ttl()
-	}
-	margin, strikes := ttlMargin, 0
-	var bad, gone [dropKinds]bool
-	if e != nil {
-		margin, bad = e.margin, e.bad
-		// past ttlLifetime a drop given up gets another try
-		if now.Sub(e.at) < ttlLifetime {
-			gone, strikes = e.gone, e.strikes
+		if late {
+			return e.ttl()
 		}
 	}
-	c.prune(now)
-	network := netOf(key)
-	if h, ok := c.nets[network]; ok && e == nil {
-		e = &ttlEntry{hop: h.hop, margin: ttlMargin, guessed: true, at: now, until: now.Add(ttlLifetime)}
-		c.m[key] = e
-		c.mu.Unlock()
-		server := key[strings.Index(key, ">")+1:]
-		errors.LogDebug(context.Background(), "Decoy222: hop ", h.hop, " for ", server, " taken from a neighbour")
+	now := c.now()
+	if e != nil && !now.After(e.until) {
 		return e.ttl()
 	}
-	e = &ttlEntry{margin: margin, bad: bad, gone: gone, strikes: strikes, busy: make(chan struct{})}
+	c.prune(now)
+	if e == nil {
+		e = &ttlEntry{margin: ttlMargin}
+	} else if now.Sub(e.at) >= ttlLifetime {
+		// a drop given up gets another try
+		e.gone, e.strikes = [dropKinds]bool{}, 0
+	}
 	c.m[key] = e
-	c.mu.Unlock()
-	hop := measure()
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	e.hop, e.at = max(hop, 0), c.now()
-	e.until = e.at.Add(ttlLifetime)
-	switch {
-	case hop < 0:
-		e.until = e.at
-	case hop == 0:
-		e.until = e.at.Add(ttlRetry)
+	e.busy = make(chan struct{})
+	hop, near := c.search(key, e, measure)
+	e.at = c.now()
+	e.until, e.guessed = e.at.Add(ttlLifetime), hop == near
+	if hop <= 0 {
+		// nothing learned, what was known stays
+		e.until, e.guessed = e.at.Add(ttlRetry), true
+		if hop < 0 {
+			// the next connection measures
+			e.until = e.at.Add(-1)
+		}
+		hop = max(e.hop, near)
 	}
-	if hop > 0 && network != "" {
-		c.nets[network] = netHop{hop: hop, at: e.at}
+	if hop != e.hop {
+		e.hop, e.margin, e.strikes = hop, ttlMargin, 0
 	}
+	e.fails = 0
 	close(e.busy)
 	e.busy = nil
 	return e.ttl()
+}
+
+// search returns the hop of e's server, 0 when it is not found and -1 when the connection is
+// closed, and the hop expected before.
+func (c *ttlCache) search(key string, e *ttlEntry, measure func(near int) int) (hop, near int) {
+	local, network := netOf(key)
+	near, sure := c.expected(e, local, network)
+	if !sure {
+		c.mu.Unlock()
+		slot := false
+		select {
+		case c.slots <- struct{}{}:
+			slot = true
+		case <-time.After(c.wait):
+		}
+		c.mu.Lock()
+		// the searches before this one may have told more
+		near, sure = c.expected(e, local, network)
+		if slot && !sure {
+			c.mu.Unlock()
+			hop = measure(near)
+			c.mu.Lock()
+			if hop > 0 {
+				c.nets[local] = netHop{hop: hop, at: c.now()}
+				if network != "" {
+					c.nets[network] = c.nets[local]
+				}
+			}
+		}
+		if slot {
+			<-c.slots
+		}
+	}
+	if sure {
+		hop = near
+		errors.LogDebug(context.Background(), "Decoy222: hop ", hop, " for ", key[len(local)+1:], " taken from a neighbour")
+	}
+	return hop, near
+}
+
+// expected returns how far the server should be, 0 when nothing tells, and whether that is
+// sure enough without a measurement: the servers of one network are equally far.
+func (c *ttlCache) expected(e *ttlEntry, local, network string) (hop int, sure bool) {
+	switch {
+	case e.hop > 0 && e.until.IsZero():
+		return 0, false
+	case e.hop > 0:
+		return e.hop, false
+	case c.nets[network].hop > 0:
+		return c.nets[network].hop, true
+	}
+	return c.nets[local].hop, false
 }
 
 func (c *ttlCache) prune(now time.Time) {
@@ -157,6 +207,7 @@ func (c *ttlCache) settled(key string) *ttlEntry {
 	return nil
 }
 
+// reached: the decoy got to the server. The TTL goes down and the hop is measured afresh.
 func (c *ttlCache) reached(key string, d decoyDrop) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -165,8 +216,9 @@ func (c *ttlCache) reached(key string, d decoyDrop) {
 	case e == nil:
 	case d.kind != dropTTL:
 		e.bad[d.kind] = true
-	case e.ttl() > 0:
-		e.margin = max(e.margin, min(e.hop-d.ttl+1, ttlMaxMargin, e.hop-1))
+	case d.ttl <= e.ttl():
+		e.margin = min(e.hop-d.ttl+1, ttlMaxMargin, e.hop-1)
+		e.until = time.Time{}
 	}
 }
 
@@ -177,9 +229,10 @@ func (c *ttlCache) works(key string, kind dropMode) bool {
 	return e == nil || !e.bad[kind] && !e.gone[kind]
 }
 
-// failed counts a decoy that got no answer. ttlFailLimit in a row re-measure the hop, or
-// give a drop without a TTL up; the TTL drop is given up once ttlStrikeLimit measurements
-// ended that way (a box that kills flows over a low TTL).
+// failed counts a decoy that got no answer. ttlFailLimit in a row move the TTL one hop nearer
+// to the server, or give a drop without a TTL up; the TTL drop is given up once ttlStrikeLimit
+// TTLs ended that way (a box that kills flows over a low TTL). The hop is measured afresh unless
+// that was just done.
 func (c *ttlCache) failed(key string, d decoyDrop) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -192,16 +245,12 @@ func (c *ttlCache) failed(key string, d decoyDrop) {
 	}
 	e.fails = 0
 	if d.kind == dropTTL {
-		// one strike per measurement: the connections of one burst fail together
-		if e.struck {
-			return
+		// always another TTL: the connections of one burst fail together and count once
+		if e.margin--; e.margin < 1 {
+			e.margin = ttlMargin
 		}
-		e.struck = true
-		e.margin = max(e.margin-1, ttlMargin)
-		if retry := e.at.Add(ttlRetry); e.guessed {
+		if e.guessed || c.now().Sub(e.at) > ttlRetry {
 			e.until = time.Time{}
-		} else if retry.Before(e.until) {
-			e.until = retry
 		}
 		if e.strikes++; e.strikes < ttlStrikeLimit {
 			return

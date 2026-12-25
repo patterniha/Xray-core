@@ -11,8 +11,8 @@ import (
 
 func ttlDrop(n int) decoyDrop { return decoyDrop{kind: dropTTL, ttl: n} }
 
-func fakeHop(hop int, calls *atomic.Int32) func() int {
-	return func() int {
+func fakeHop(hop int, calls *atomic.Int32) func(int) int {
+	return func(int) int {
 		calls.Add(1)
 		return hop
 	}
@@ -21,7 +21,7 @@ func fakeHop(hop int, calls *atomic.Int32) func() int {
 func TestDecoyTTLSingleFlight(t *testing.T) {
 	c := newTTLCache()
 	var calls atomic.Int32
-	measure := func() int {
+	measure := func(int) int {
 		calls.Add(1)
 		time.Sleep(50 * time.Millisecond)
 		return 19
@@ -84,8 +84,8 @@ func TestDecoyTTLReachedStepsDown(t *testing.T) {
 	if got := c.decoyTTL("k", measure); got != 0 {
 		t.Fatalf("hop 5, margin 8: got %d", got)
 	}
-	if calls.Load() != 1 {
-		t.Fatalf("measured %d times", calls.Load())
+	if calls.Load() != 3 {
+		t.Fatalf("every dial after a reach must measure again: measured %d times", calls.Load())
 	}
 }
 
@@ -103,17 +103,26 @@ func TestDecoyTTLFailsInvalidate(t *testing.T) {
 		t.Fatalf("a success between two fails must keep the entry, measured %d times", calls.Load())
 	}
 	c.failed("k", ttlDrop(c.m["k"].ttl()))
-	if c.decoyTTL("k", measure); calls.Load() != 1 {
-		t.Fatalf("no re-measure within %v of the last one, measured %d times", ttlRetry, calls.Load())
+	if got := c.decoyTTL("k", measure); got != 18 || calls.Load() != 1 {
+		t.Fatalf("two fails in a row must move the TTL, and not re-measure within %v: got %d, measured %d times", ttlRetry, got, calls.Load())
 	}
 	now = now.Add(ttlRetry + time.Second)
+	c.reached("k", ttlDrop(18))
 	if got := c.decoyTTL("k", measure); got != 17 || calls.Load() != 2 {
-		t.Fatalf("two fails in a row must re-measure: got %d, measured %d times", got, calls.Load())
+		t.Fatalf("a reach must lower the TTL and re-measure: got %d, measured %d times", got, calls.Load())
 	}
-	c.reached("k", ttlDrop(c.m["k"].ttl()))
+	c.reached("k", ttlDrop(17))
 	now = now.Add(ttlLifetime + time.Second)
 	if got := c.decoyTTL("k", measure); got != 16 || calls.Load() != 3 {
 		t.Fatalf("a re-measure keeps the margin a reach raised: got %d, measured %d times", got, calls.Load())
+	}
+	now = now.Add(ttlLifetime + time.Second)
+	if got := c.decoyTTL("k", fakeHop(0, &calls)); got != 16 || calls.Load() != 4 {
+		t.Fatalf("a failed re-measure keeps the hop: got %d, measured %d times", got, calls.Load())
+	}
+	now = now.Add(ttlRetry + time.Second)
+	if got := c.decoyTTL("k", fakeHop(12, &calls)); got != 10 || calls.Load() != 5 {
+		t.Fatalf("another hop starts with the usual margin: got %d, measured %d times", got, calls.Load())
 	}
 }
 
@@ -163,21 +172,25 @@ func TestNeighbourGuess(t *testing.T) {
 			t.Fatalf("%s must be measured", key)
 		}
 	}
+	n := calls.Load()
 	c.reached(second, ttlDrop(17))
 	if a, b := c.m[first].ttl(), c.m[second].ttl(); a != 17 || b != 16 {
 		t.Fatalf("after a reach on the guessed server: first %d, second %d", a, b)
 	}
-	n := calls.Load()
-	c.failed(second, ttlDrop(16))
-	c.failed(second, ttlDrop(16))
-	if got := c.decoyTTL(second, fakeHop(12, &calls)); calls.Load() != n+1 || c.m[second].guessed {
-		t.Fatalf("a failed guess must be measured on the next dial: TTL %d, measured %d more times", got, calls.Load()-n)
+	if got := c.decoyTTL(second, fakeHop(12, &calls)); got != 10 || calls.Load() != n+1 || c.m[second].guessed {
+		t.Fatalf("a wrong guess must be measured on the next dial: TTL %d, measured %d more times", got, calls.Load()-n)
 	}
 	if got := c.m[first].ttl(); got != 17 {
 		t.Fatalf("the first server changed to %d", got)
 	}
-	if netOf("k") != "" || netOf("a>[2001:db8:1:2::3]:443") != "a>2001:db8:1::" {
-		t.Fatalf("netOf: %q %q", netOf("k"), netOf("a>[2001:db8:1:2::3]:443"))
+	var near int
+	c.decoyTTL("10.0.0.2>5.6.7.8:443", func(expected int) int { near = expected; return expected })
+	if near != 12 {
+		t.Fatalf("a server elsewhere starts from the last hop measured: got %d", near)
+	}
+	_, none := netOf("k")
+	if local, network := netOf("a>[2001:db8:1:2::3]:443"); none != "" || local != "a" || network != "a>2001:db8:1::" {
+		t.Fatalf("netOf: %q, %q %q", none, local, network)
 	}
 }
 
