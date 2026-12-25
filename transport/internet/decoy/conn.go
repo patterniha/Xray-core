@@ -96,6 +96,25 @@ func (c *decoyConn) pickDrop() (decoyDrop, bool) {
 	return decoyDrop{}, false
 }
 
+// silentWait is how long the server may stay silent before the decoy counts as lost: a
+// firewall that did not see it first lets nothing through. rttUs is 0 when it was not measured,
+// the line may be slower than a second then.
+func silentWait(rttUs uint32) time.Duration {
+	if rttUs == 0 {
+		return 3 * time.Second
+	}
+	return max(time.Second, 4*time.Duration(rttUs)*time.Microsecond)
+}
+
+// giveUp closes the connection after silentWait: a new one is faster than waiting for it.
+func (c *decoyConn) giveUp() {
+	c.reported.Store(true)
+	Count("noreply")
+	errors.LogWarning(c.ctx, "Decoy222: closed the connection to ", c.addr, ", no answer after the decoy sent with ", c.drop)
+	ttls.failed(c.key, c.drop)
+	c.Close()
+}
+
 func ttlSockopt(ipv6 bool) (level, opt int) {
 	if ipv6 {
 		return syscall.IPPROTO_IPV6, syscall.IPV6_UNICAST_HOPS

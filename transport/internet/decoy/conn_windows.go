@@ -295,6 +295,12 @@ type noDecoy string
 
 func (e noDecoy) Error() string { return string(e) }
 
+// silent: nothing came back since the decoy, not even a SACK.
+func (c *decoyConn) silent(info *tcpInfo) bool {
+	b := c.before
+	return b != nil && !c.resent.Load() && info.DupAcks == b.DupAcks && info.BytesIn == b.BytesIn && info.acked() == b.acked()
+}
+
 // watchDecoy judges the decoy by SIO_TCP_INFO: no data back means the drop broke the
 // connection.
 func (c *decoyConn) watchDecoy() {
@@ -304,6 +310,12 @@ func (c *decoyConn) watchDecoy() {
 	}
 	acked := false
 	deadline := time.Now().Add(decoyAckWait)
+	rtt := before.RttUs
+	if before.SynRetrans > 0 {
+		// a guess, or what Windows remembers of the address
+		rtt = 0
+	}
+	lost := time.Now().Add(silentWait(rtt))
 	for wait := 5 * time.Millisecond; ; wait = min(2*wait, 100*time.Millisecond) {
 		info := connInfo(c.raw)
 		if info == nil {
@@ -328,6 +340,10 @@ func (c *decoyConn) watchDecoy() {
 				errors.LogWarning(c.ctx, "Decoy222: no answer from ", c.addr, " after the decoy sent with ", c.drop)
 				ttls.failed(c.key, c.drop)
 			}
+			return
+		}
+		if time.Now().After(lost) && c.silent(info) {
+			c.giveUp()
 			return
 		}
 		time.Sleep(wait)

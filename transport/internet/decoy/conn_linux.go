@@ -214,6 +214,7 @@ func (c *decoyConn) watchDecoy(before *unix.TCPInfo) {
 	if c.key != "" {
 		defer func() { c.verdict(before, last) }()
 	}
+	lost := time.Now().Add(silentWait(before.Rtt))
 	wait := 5 * time.Millisecond
 	for deadline := time.Now().Add(decoyAckWait); time.Now().Before(deadline); {
 		info, gone := c.info()
@@ -230,6 +231,12 @@ func (c *decoyConn) watchDecoy(before *unix.TCPInfo) {
 			return
 		}
 		if gone || info.State == unix.BPF_TCP_CLOSE {
+			return
+		}
+		// not even a SACK: kernels before 4.18 have no Delivered
+		if time.Now().After(lost) && info.Bytes_acked == before.Bytes_acked && info.Bytes_received == before.Bytes_received &&
+			info.Delivered == before.Delivered && info.Sacked == 0 {
+			c.giveUp()
 			return
 		}
 		time.Sleep(wait)
