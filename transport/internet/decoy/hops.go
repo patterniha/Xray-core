@@ -18,7 +18,8 @@ const (
 	ttlMaxMargin   = 8
 	ttlFailLimit   = 2
 	ttlStrikeLimit = 2
-	ttlWait        = 4 * time.Second
+	// a search takes 5 s on a slow line
+	ttlWait = 6 * time.Second
 	// searches at a time: some lines drop the SYNs above a budget of about 150
 	ttlSearches = 6
 )
