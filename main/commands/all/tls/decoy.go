@@ -113,6 +113,9 @@ func describeDecoy(w io.Writer, dialMode string) error {
 	if o.TransmitFile() {
 		fmt.Fprintln(w, "transmitfile: true (Windows: no WinDivert)")
 	}
+	if cuts := o.Cuts(); cuts != "" {
+		fmt.Fprintln(w, "cuts:", cuts)
+	}
 	fmt.Fprintln(w, "method:", o.Method())
 	fmt.Fprintln(w, "drop:", o.Drop())
 	if name := o.EmbedName(); name != "" {

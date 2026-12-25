@@ -99,8 +99,17 @@ type decoyOption struct {
 	hello  func(name string, below int) []byte
 	// Windows: TransmitFile even as administrator, no WinDivert
 	transmitFile bool
+	// how the real ClientHello is cut into TLS records, 1 to 4 as in cutWords, 0 is 4
+	cut int
 	// the shortest decoy wanted, 0 for any
 	least int
+}
+
+var cutWords = [...]struct{ word, cuts string }{
+	{"cut1", "no first cut, name cut only when the name is in the first part"},
+	{"cut2", "no first cut, name cut always"},
+	{"cut3", "first cut, name cut only when the name comes after it"},
+	{"cut4", "first cut, name cut always"},
 }
 
 type Option = decoyOption
@@ -122,12 +131,22 @@ func Parse(spec string) (*Option, bool) {
 		o.transmitFile = true
 		word, rest, _ = strings.Cut(rest, ".")
 	}
+	for i, c := range cutWords {
+		if word == c.word && strings.Contains(rest, ".") {
+			o.cut = i + 1
+			word, rest, _ = strings.Cut(rest, ".")
+			break
+		}
+	}
 	if (word == "hellostart" || word == "hostname") && strings.Contains(rest, ".") {
 		return nil, false
 	}
 	if m, ok := methodByWord(word); ok && (m == decoyHex || strings.Contains(rest, ".")) {
 		o.method = m
 		word, rest, _ = strings.Cut(rest, ".")
+	}
+	if o.cut != 0 && o.method != decoyHello && o.method != decoyHex {
+		return nil, false
 	}
 	name, explicitDrop := word, false
 	if rest != "" {
@@ -170,6 +189,14 @@ func (o *Option) Embedded() bool { return o.method == decoyEmbed }
 func (o *Option) Strict() bool { return o.strict }
 
 func (o *Option) TransmitFile() bool { return o.transmitFile }
+
+// Cuts is empty when the dialMode doesn't choose them.
+func (o *Option) Cuts() string {
+	if o.cut == 0 {
+		return ""
+	}
+	return cutWords[o.cut-1].cuts
+}
 
 func (o *Option) Method() string { return methods[o.method].word }
 
@@ -256,6 +283,34 @@ func swapPlan(data []byte, start, end int, o *decoyOption) decoyPlan {
 	return decoyPlan{real: framed[:recEnd], decoy: whole, tail: framed[recEnd:], how: "swap"}
 }
 
+// frame cuts the real ClientHello into TLS records for a decoy of n bytes: the first cut is
+// where the decoy ends, the name cut in the middle of the real name. Some filters read the
+// resend too, but not a ClientHello that goes on past the end of its record: either cut hides
+// a name in the first part. With the first cut the rest starts with a record header; when that
+// record goes on in a second packet, they read that packet as a list of extensions, and only
+// the name cut hides a name there.
+func (o *decoyOption) frame(data []byte, start, end, n int) []byte {
+	if n >= tlsRecordEnd(data) {
+		return nil
+	}
+	name, last := (start+end)/2, n-tlsRecordHeader
+	switch {
+	case o.cut == 1 && start >= n:
+		return tlsRecordSplit(data)
+	case o.cut == 1, o.cut == 2:
+		return tlsRecordSplit(data, name)
+	case start >= n:
+		return tlsRecordSplit(data, n, name)
+	case o.cut == 3, end > n:
+		return tlsRecordSplit(data, n)
+	case name < last:
+		// the header of the name cut moves the rest on
+		return tlsRecordSplit(data, name, last)
+	}
+	// the name ends where the decoy does, no room for both
+	return tlsRecordSplit(data, name)
+}
+
 // helloPlan's decoy is Chrome 120's ClientHello: without a post-quantum key share it fits in
 // one packet. A real ClientHello that is not longer gets a decoy of its own fingerprint, or
 // the small one where that is not shorter either.
@@ -275,15 +330,15 @@ func helloPlan(data []byte, start, end int, o *decoyOption) decoyPlan {
 			return decoyPlan{why: "hello: no decoy ClientHello, " + err.Error()}
 		}
 	}
-	framed := tlsRecordSplit(data, len(decoy))
+	framed := o.frame(data, start, end, len(decoy))
 	if framed == nil {
 		return fellBack(swapPlan(data, start, end, o), "hello: the ClientHello is not whole in the write, or not longer than the decoy")
 	}
 	return decoyPlan{real: framed[:len(decoy)], decoy: decoy, tail: framed[len(decoy):], how: "hello"}
 }
 
-func hexPlan(data []byte, _, _ int, o *decoyOption) decoyPlan {
-	framed := tlsRecordSplit(data, len(o.raw))
+func hexPlan(data []byte, start, end int, o *decoyOption) decoyPlan {
+	framed := o.frame(data, start, end, len(o.raw))
 	if framed == nil {
 		return decoyPlan{why: "the hex decoy is not shorter than the ClientHello"}
 	}
