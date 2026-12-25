@@ -1,7 +1,6 @@
 package tls
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/tls"
@@ -16,6 +15,7 @@ import (
 	"github.com/xtls/xray-core/common/dice"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/utils"
+	"github.com/xtls/xray-core/transport/internet/decoy"
 )
 
 type Interface interface {
@@ -210,27 +210,6 @@ func (c *UConn) ConnectionState() tls.ConnectionState {
 	return state
 }
 
-// decoyHello is a ClientHello of fingerprint id for name, shorter than below, preferably
-// one with name early enough to be in the first packet.
-func decoyHello(name string, id utls.ClientHelloID, below int) (fits []byte) {
-	for range 24 {
-		u := utls.UClient(nil, &utls.Config{ServerName: name, InsecureSkipVerify: true}, id)
-		if u.BuildHandshakeState() != nil {
-			break
-		}
-		raw := u.HandshakeState.Hello.Raw
-		hello := append([]byte{0x16, 3, 1, byte(len(raw) >> 8), byte(len(raw))}, raw...)
-		if len(hello) < below {
-			fits = hello
-			if bytes.Index(hello, []byte(name)) < 1000 {
-				break
-			}
-		}
-		id.Seed = nil // a new shape for the randomized fingerprints
-	}
-	return fits
-}
-
 // EmbedDecoy gives a Decoy222 conn under c a decoy ClientHello in u's fingerprint. For
 // embed it goes inside u's ClientHello as an unknown extension, before a pre_shared_key,
 // which must stay last.
@@ -244,7 +223,7 @@ func EmbedDecoy(c net.Conn, u *utls.UConn) {
 		case interface {
 			SetDecoyHello(func(name string, below int) []byte)
 		}:
-			d.SetDecoyHello(func(name string, below int) []byte { return decoyHello(name, id, below) })
+			d.SetDecoyHello(func(name string, below int) []byte { return decoy.ClientHello(name, id, below) })
 			return
 		case interface {
 			DecoyName() string
@@ -253,7 +232,7 @@ func EmbedDecoy(c net.Conn, u *utls.UConn) {
 			// BuildHandshakeState sets NextProtos to the fingerprint's ALPN, which WebsocketHandshakeContext reads.
 			config := *utils.AccessField[*utls.Config](u, "config")
 			defer func(protos []string) { config.NextProtos = protos }(config.NextProtos)
-			hello := decoyHello(d.DecoyName(), id, math.MaxInt)
+			hello := decoy.ClientHello(d.DecoyName(), id, math.MaxInt)
 			if hello == nil || u.BuildHandshakeState() != nil {
 				return
 			}

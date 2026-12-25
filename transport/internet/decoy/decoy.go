@@ -16,6 +16,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	utls "github.com/refraction-networking/utls"
 )
 
 type decoyMethod int
@@ -252,20 +254,26 @@ func swapPlan(data []byte, start, end int, o *decoyOption) decoyPlan {
 	return decoyPlan{real: framed[:recEnd], decoy: whole, tail: framed[recEnd:], how: "swap"}
 }
 
+// helloPlan's decoy is Chrome 120's ClientHello: without a post-quantum key share it fits in
+// one packet. A real ClientHello that is not longer gets a decoy of its own fingerprint, or
+// the small one where that is not shorter either.
 func helloPlan(data []byte, start, end int, o *decoyOption) decoyPlan {
-	var decoy, framed []byte
-	if o.hello != nil {
-		if decoy = o.hello(o.decoy, len(data)); decoy != nil {
-			framed = tlsRecordSplit(data, len(decoy))
-		}
+	var decoy []byte
+	below := tlsRecordEnd(data)
+	// Chrome pads a shorter ClientHello to 517 bytes
+	if below > 517 {
+		decoy = ClientHello(o.decoy, utls.HelloChrome_120, below)
 	}
-	if framed == nil {
+	if decoy == nil && o.hello != nil {
+		decoy = o.hello(o.decoy, below)
+	}
+	if decoy == nil || len(decoy) >= below {
 		var err error
 		if decoy, err = freshHello(o.decoy); err != nil {
 			return decoyPlan{why: "hello: no decoy ClientHello, " + err.Error()}
 		}
-		framed = tlsRecordSplit(data, len(decoy))
 	}
+	framed := tlsRecordSplit(data, len(decoy))
 	if framed == nil {
 		return fellBack(swapPlan(data, start, end, o), "hello: the ClientHello is not whole in the write, or not longer than the decoy")
 	}
@@ -453,6 +461,27 @@ func tlsRecordSplit(data []byte, cuts ...int) []byte {
 		out = append(out, part...)
 	}
 	return append(out, data[end:]...)
+}
+
+// ClientHello is a ClientHello of fingerprint id for name, shorter than below, preferably
+// one with name early enough to be in the first packet.
+func ClientHello(name string, id utls.ClientHelloID, below int) (fits []byte) {
+	for range 24 {
+		u := utls.UClient(nil, &utls.Config{ServerName: name, InsecureSkipVerify: true}, id)
+		if u.BuildHandshakeState() != nil {
+			break
+		}
+		raw := u.HandshakeState.Hello.Raw
+		hello := append([]byte{0x16, 3, 1, byte(len(raw) >> 8), byte(len(raw))}, raw...)
+		if len(hello) < below {
+			fits = hello
+			if bytes.Index(hello, []byte(name)) < 1000 {
+				break
+			}
+		}
+		id.Seed = nil // a new shape for the randomized fingerprints
+	}
+	return fits
 }
 
 func smallHello(name string) ([]byte, error) {
