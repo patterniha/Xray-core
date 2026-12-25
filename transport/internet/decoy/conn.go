@@ -157,8 +157,11 @@ func measureHop(ctx context.Context, raw syscall.RawConn, local net.Addr, remote
 	if la, ok := local.(*net.TCPAddr); ok {
 		d.LocalAddr = &gonet.TCPAddr{IP: la.IP, Zone: la.Zone}
 	}
-	// a probe completes one round trip after it left, and the handshake just measured that
-	wait := min(max(hopWait, 2*time.Duration(rttUs)*time.Microsecond+100*time.Millisecond), hopWaitMost)
+	rtt := time.Duration(rttUs) * time.Microsecond
+	if rtt == 0 {
+		// the check of near would wait hopWaitMost for a server that is farther
+		near = 0
+	}
 	dial := func(ctx context.Context, ttl int) bool {
 		d := d
 		d.Control = func(network, address string, rc syscall.RawConn) error {
@@ -182,7 +185,7 @@ func measureHop(ctx context.Context, raw syscall.RawConn, local net.Addr, remote
 		conn.Close()
 		return true
 	}
-	return searchHop(near, func(ttls []int) int { return hopRound(context.WithoutCancel(ctx), wait, ttls, dial) })
+	return searchHop(near, func(ttls []int) int { return hopRound(context.WithoutCancel(ctx), rtt, ttls, dial) })
 }
 
 // searchHop finds the lowest TTL that completes: a coarse round, then the TTLs up to its
@@ -228,12 +231,24 @@ func searchHop(near int, round func(ttls []int) int) int {
 	return 0
 }
 
+// hopTime is how long a round lasts: a probe completes one round trip after it left.
+func hopTime(rtt time.Duration) time.Duration {
+	return min(max(hopWait, 2*rtt+100*time.Millisecond), hopWaitMost)
+}
+
 // hopRound dials once with each TTL, all at the same time, and returns the lowest that connected.
-// A probe that dies on the way gets no answer, so a round takes all of wait: a late answer looks
-// the same until it comes, and a low TTL missed gives a decoy that reaches the server.
-func hopRound(ctx context.Context, wait time.Duration, ttls []int, dial func(ctx context.Context, ttl int) bool) int {
-	ctx, cancel := context.WithTimeout(ctx, wait)
+// A probe that dies on the way gets no answer, so a round takes all of hopTime: a late answer looks
+// the same until it comes, and a low TTL missed gives a decoy that reaches the server. rtt is 0 when
+// it was not measured: the first answer tells it then, and may take hopWaitMost.
+func hopRound(ctx context.Context, rtt time.Duration, ttls []int, dial func(ctx context.Context, ttl int) bool) int {
+	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	start, wait := time.Now(), hopWaitMost
+	if rtt > 0 {
+		wait = hopTime(rtt)
+	}
+	end := time.AfterFunc(wait, cancel)
+	defer end.Stop()
 	got := make(chan int, len(ttls))
 	for _, ttl := range ttls {
 		go func() {
@@ -245,7 +260,15 @@ func hopRound(ctx context.Context, wait time.Duration, ttls []int, dial func(ctx
 	}
 	hop := 0
 	for range ttls {
-		if ttl := <-got; ttl > 0 && (hop == 0 || ttl < hop) {
+		ttl := <-got
+		if ttl == 0 {
+			continue
+		}
+		if rtt == 0 {
+			rtt = time.Since(start)
+			end.Reset(hopTime(rtt) - rtt)
+		}
+		if hop == 0 || ttl < hop {
 			hop = ttl
 		}
 	}

@@ -478,10 +478,12 @@ func decoySend(ctx context.Context, raw syscall.RawConn, real, decoy []byte, dro
 	return queued, err
 }
 
-// hopRoute returns the round trip time of the real socket and how to prepare a probe.
+// hopRoute returns the round trip time of the real socket, 0 when it was not measured, and how to
+// prepare a probe.
 func hopRoute(_ context.Context, raw syscall.RawConn, ipv6 bool) (rttUs uint32, prepare func(fd uintptr, ttl int) error, err error) {
 	err = raw.Control(func(fd uintptr) {
-		if info := handleInfo(windows.Handle(fd)); info != nil {
+		// after a second SYN it is a guess, or what Windows remembers of the address
+		if info := handleInfo(windows.Handle(fd)); info != nil && info.SynRetrans == 0 {
 			rttUs = info.RttUs
 		}
 	})
