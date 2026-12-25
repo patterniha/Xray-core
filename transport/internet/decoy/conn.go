@@ -19,7 +19,7 @@ const (
 	decoyQueueWait  = time.Second
 	decoyPoll       = time.Millisecond
 	decoyAckWait    = 5 * time.Second
-	decoySettle     = 5 * time.Millisecond
+	decoySettle     = 30 * time.Millisecond
 	decoySettleMost = 500 * time.Millisecond
 	hopLast         = 30
 	hopFineTries    = 2

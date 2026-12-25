@@ -20,7 +20,10 @@ import (
 
 const (
 	divertWait = time.Second
-	resendPoll = 30 * time.Millisecond
+	// between the decoy and the rest: a firewall that handles the rest first blocks the
+	// connection, up to 2% of them when it follows at once
+	divertPause = 30 * time.Millisecond
+	resendPoll  = 30 * time.Millisecond
 	// every path carries a packet this long (the IPv6 minimum MTU)
 	divertSafeLength = 1280
 	tcpSACKOption    = 5
@@ -263,6 +266,7 @@ func (c *decoyConn) divertSend(real, decoy []byte, drop decoyDrop) (queued bool,
 		return true, err
 	}
 	c.resendFirst(filter, uint16(local.Port), packets, fakes)
+	time.Sleep(divertPause)
 	return true, nil
 }
 
