@@ -57,8 +57,9 @@ type dropMode int
 const (
 	dropAuto dropMode = iota
 	dropTTL
-	dropOptions
+	// auto tries these in this order: many networks drop packets with IP options at once
 	dropMD5
+	dropOptions
 	dropKinds
 )
 

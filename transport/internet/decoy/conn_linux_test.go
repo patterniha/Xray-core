@@ -256,8 +256,8 @@ func TestPickDropChain(t *testing.T) {
 	until := time.Now().Add(ttlLifetime)
 	ttls.m["near"] = &ttlEntry{hop: 3, margin: ttlMargin, at: time.Now(), until: until}
 	ttls.m["far"] = &ttlEntry{hop: 19, margin: ttlMargin, at: time.Now(), until: until}
-	ttls.m["options reached"] = &ttlEntry{hop: 3, margin: ttlMargin, at: time.Now(), until: until}
-	ttls.m["options reached"].bad[dropOptions] = true
+	ttls.m["md5 reached"] = &ttlEntry{hop: 3, margin: ttlMargin, at: time.Now(), until: until}
+	ttls.m["md5 reached"].bad[dropMD5] = true
 	ttls.m["both reached"] = &ttlEntry{hop: 3, margin: ttlMargin, at: time.Now(), until: until}
 	ttls.m["both reached"].bad = [dropKinds]bool{dropOptions: true, dropMD5: true}
 	defer func(old func() bool) { md5Supported = old }(md5Supported)
@@ -268,11 +268,11 @@ func TestPickDropChain(t *testing.T) {
 		ok        bool
 	}{
 		{"far", false, true, ttlDrop(17), true},
-		{"near", false, true, decoyDrop{kind: dropOptions}, true},
-		{"near", true, true, decoyDrop{kind: dropMD5}, true},
+		{"near", false, true, decoyDrop{kind: dropMD5}, true},
+		{"near", false, false, decoyDrop{kind: dropOptions}, true},
 		{"near", true, false, decoyDrop{}, false},
-		{"options reached", false, true, decoyDrop{kind: dropMD5}, true},
-		{"options reached", false, false, decoyDrop{}, false},
+		{"md5 reached", false, true, decoyDrop{kind: dropOptions}, true},
+		{"md5 reached", true, true, decoyDrop{}, false},
 		{"both reached", false, true, decoyDrop{}, false},
 	} {
 		md5Supported = func() bool { return c.md5 }
