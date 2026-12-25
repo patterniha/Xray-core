@@ -45,8 +45,9 @@ const dialModeSeparator = ";"
 // sends oob.0,0 on IPv4 and oob.5,_,8 on IPv6.
 //
 // "Decoy222.[strict.][transmitfile.][hello|swap|hex|get|post|embed.][1..255|ipopt|md5.]<name or hex>"
-// sends, before a TLS ClientHello, a decoy that reaches the middlebox but dies before the
-// server, and the real bytes follow. Linux, Android and Windows, no root (embed: any OS):
+// sends the first bytes of a TLS ClientHello as a decoy that reaches the middlebox but dies
+// before the server, then the rest; the first bytes, now the real ones, go out once the
+// server reports them missing. Linux, Android and Windows, no root (embed: any OS):
 // "Decoy222.chatgpt.com", "Decoy222.swap.17.chatgpt.com". On Windows as administrator the
 // decoy goes by the WinDivert driver xray carries (x86 only), which md5 needs; transmitfile
 // keeps it on the TransmitFile method used without administrator rights.

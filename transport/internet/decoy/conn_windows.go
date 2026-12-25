@@ -46,6 +46,11 @@ type tcpInfo struct {
 	SynRetrans                                              uint8
 }
 
+// acked counts the bytes the server has confirmed.
+func (i *tcpInfo) acked() uint64 {
+	return i.BytesOut - uint64(i.BytesRetrans) - uint64(i.InFlight)
+}
+
 func handleInfo(h windows.Handle) *tcpInfo {
 	var version, n uint32
 	info := &tcpInfo{}
@@ -99,6 +104,7 @@ type decoyConn struct {
 	end         int
 	before      *tcpInfo
 	divert      bool
+	resent      atomic.Bool
 	sid         atomic.Pointer[[]byte]
 	reported    atomic.Bool
 }
@@ -253,9 +259,8 @@ func (c *decoyConn) watchDecoy() {
 		}
 		if !acked && info.InFlight == 0 && info.BytesOut-before.BytesOut >= uint64(c.end) {
 			acked, deadline = true, time.Now().Add(decoyVerdictWait)
-			// all acked with no retransmit: the server took the decoy itself. with WinDivert
-			// TCP never sent the decoy, so a clean ack proves nothing
-			if info.BytesRetrans == before.BytesRetrans && !c.divert {
+			// all acked with no retransmit: the server took the decoy itself
+			if info.BytesRetrans == before.BytesRetrans && !c.resent.Load() {
 				c.reportReached()
 			}
 		}

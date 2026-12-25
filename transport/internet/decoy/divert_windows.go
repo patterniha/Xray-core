@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common/errors"
@@ -19,8 +20,10 @@ import (
 
 const (
 	divertWait = time.Second
+	resendPoll = 30 * time.Millisecond
 	// every path carries a packet this long (the IPv6 minimum MTU)
 	divertSafeLength = 1280
+	tcpSACKOption    = 5
 	tcpMD5Option     = 19
 )
 
@@ -75,6 +78,8 @@ type divertPacket struct {
 	// where its payload starts in the bytes written
 	at int
 }
+
+func (p *divertPacket) seq() uint32 { return binary.BigEndian.Uint32(p.data[p.ip+4:]) }
 
 func (p *divertPacket) inject(h *windivert.Handle) error {
 	if err := h.Send(p.data, &p.addr); err != nil {
@@ -175,8 +180,9 @@ func (p *divertPacket) fake(payload []byte, shift uint32, drop decoyDrop) (*dive
 	return out, nil
 }
 
-// divertSend writes real, takes its packets off the wire, and sends for each one a decoy
-// packet with the same headers first. queued false means nothing was sent.
+// divertSend writes real, takes its packets off the wire, and sends a decoy packet with the
+// same headers in place of each one. The real packets go out once the server's SACK of the
+// bytes that follow shows them missing. queued false means nothing was sent.
 func (c *decoyConn) divertSend(real, decoy []byte, drop decoyDrop) (queued bool, err error) {
 	local, ok := c.LocalAddr().(*net.TCPAddr)
 	if !ok {
@@ -208,16 +214,15 @@ func (c *decoyConn) divertSend(real, decoy []byte, drop decoyDrop) (queued bool,
 				return
 			}
 			p.data = append([]byte(nil), buf[:n]...)
-			// kept even when odd: every packet taken goes back on the wire
+			// kept even when odd: without a decoy every packet taken goes back on the wire
 			packets = append(packets, p)
 			if p.ip, p.tcp, whole = packetHeaders(p.data); !whole {
 				return
 			}
-			seq := binary.BigEndian.Uint32(p.data[p.ip+4:])
 			if len(packets) == 1 {
-				base = seq
+				base = p.seq()
 			}
-			p.at = int(int32(seq - base))
+			p.at = int(int32(p.seq() - base))
 			have += len(p.data) - p.ip - p.tcp
 		}
 	}()
@@ -227,7 +232,7 @@ func (c *decoyConn) divertSend(real, decoy []byte, drop decoyDrop) (queued bool,
 	}
 	_ = h.ShutdownRecv()
 	<-done
-	// from here the real bytes are on their way whatever happens to the decoy
+	// from here TCP delivers the real bytes whatever happens to the decoy
 	if len(packets) == 0 {
 		return true, noDecoy(fmt.Sprintf("WinDivert saw no packet within %v (another WinDivert program?)", divertWait))
 	}
@@ -244,10 +249,128 @@ func (c *decoyConn) divertSend(real, decoy []byte, drop decoyDrop) (queued bool,
 			fakes = append(fakes, f...)
 		}
 	}
-	for _, p := range append(fakes, packets...) {
-		if ierr := p.inject(h); ierr != nil && err == nil {
+	for _, p := range fakes {
+		if ierr := p.inject(h); ierr != nil {
 			err = noDecoy(ierr.Error())
+			break
 		}
 	}
-	return true, err
+	if err != nil {
+		// no SACK to wait for without a whole decoy
+		for _, p := range packets {
+			_ = p.inject(h)
+		}
+		return true, err
+	}
+	c.resendFirst(filter, uint16(local.Port), packets)
+	return true, nil
+}
+
+// isSACK: p is an ACK with a SACK and nothing else.
+func (p *divertPacket) isSACK() bool {
+	// the last three flags are RST, SYN and FIN
+	if len(p.data) != p.ip+p.tcp || p.data[p.ip+13]&7 != 0 {
+		return false
+	}
+	for o := p.data[p.ip+20:]; len(o) > 1 && o[0] != 0; {
+		switch o[0] {
+		case tcpSACKOption:
+			return true
+		case 1:
+			o = o[1:]
+		default:
+			o = o[min(max(int(o[1]), 2), len(o)):]
+		}
+	}
+	return false
+}
+
+// resendFirst sends packets, the first part, when the server's SACK shows them missing. That
+// SACK stays hidden from Windows, which would count a loss and then upload slowly.
+//
+// Windows still resends by its timer. It fills up the last packet of the first part to a full
+// one with bytes that follow, which the server has, so that packet goes out as it was. When
+// the server's ACK stops there, those are missing too: Windows takes them for resent, so they
+// go out from here.
+func (c *decoyConn) resendFirst(filter *windivert.Filter, port uint16, packets []*divertPacket) {
+	before := connInfo(c.raw)
+	last := packets[len(packets)-1]
+	n := len(last.data) - last.ip - last.tcp
+	// more than one packet when the adapter does the splitting: too long to send from here
+	if before == nil || n > int(before.Mss) {
+		return
+	}
+	var real []*divertPacket
+	for _, p := range packets {
+		r, err := p.fake(p.data[p.ip+p.tcp:], 0, decoyDrop{})
+		if err != nil {
+			return
+		}
+		real = append(real, r)
+	}
+	acks, err := windivert.InboundTCPAck(c.addr.AddrPort(), port, packets[0].seq())
+	if err != nil {
+		return
+	}
+	h, err := openDivert(filter.Longer(last.seq(), n).Or(acks))
+	if err != nil {
+		errors.LogDebug(c.ctx, "Decoy222: the resend of the first part is left to Windows, WinDivert: ", err)
+		return
+	}
+	rtt := time.Duration(before.RttUs) * time.Microsecond
+	var cut atomic.Pointer[divertPacket]
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		buf := make([]byte, windivert.MTUMax)
+		var sent time.Time
+		for {
+			p := &divertPacket{}
+			size, err := h.Recv(buf, &p.addr)
+			if err != nil {
+				return
+			}
+			p.data = buf[:size]
+			var ok bool
+			p.ip, p.tcp, ok = packetHeaders(p.data)
+			if ok && p.isSACK() {
+				// every packet of the rest brings one, a later one means the resend got lost
+				if time.Since(sent) > rtt {
+					sent = time.Now()
+					c.resent.Store(true)
+					for _, r := range real {
+						_ = r.inject(h)
+					}
+				}
+				continue
+			}
+			if ok && len(p.data) > p.ip+p.tcp+n {
+				if after, err := p.fake(p.data[p.ip+p.tcp+n:], uint32(n), decoyDrop{}); err == nil {
+					cut.Store(after)
+					p = real[len(real)-1]
+				}
+			}
+			_ = p.inject(h)
+		}
+	}()
+	go func() {
+		defer h.Close()
+		// nothing past the first part is sent yet
+		end := before.BytesOut - uint64(before.BytesRetrans)
+		for deadline := time.Now().Add(decoyAckWait); time.Now().Before(deadline); time.Sleep(resendPoll) {
+			info := connInfo(c.raw)
+			if info == nil || info.State != tcpEstablished {
+				break
+			}
+			acked := info.acked()
+			if acked >= end {
+				if p := cut.Load(); p != nil && acked == end {
+					_ = p.inject(h)
+				}
+				break
+			}
+		}
+		_ = h.ShutdownRecv()
+		<-done
+	}()
 }
