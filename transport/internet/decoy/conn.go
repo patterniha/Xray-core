@@ -100,10 +100,10 @@ func (c *decoyConn) pickDrop() (decoyDrop, bool) {
 
 // silentWait is how long the server may stay silent before the decoy counts as lost: a
 // firewall that did not see it first lets nothing through. rttUs is 0 when it was not measured,
-// the line may be slower than a second then.
+// as after a lost SYN: Windows may send the rest, or repeat it, only after 3 s then.
 func silentWait(rttUs uint32) time.Duration {
 	if rttUs == 0 {
-		return 3 * time.Second
+		return 4500 * time.Millisecond
 	}
 	return max(time.Second, 4*time.Duration(rttUs)*time.Microsecond)
 }
