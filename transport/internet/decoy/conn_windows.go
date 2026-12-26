@@ -288,8 +288,30 @@ func (e noDecoy) Error() string { return string(e) }
 
 // silent: nothing came back since the decoy, not even a SACK.
 func (c *decoyConn) silent(info *tcpInfo) bool {
-	b := c.before
-	return b != nil && !c.resent.Load() && info.DupAcks == b.DupAcks && info.BytesIn == b.BytesIn && info.acked() == b.acked()
+	return c.before != nil && !c.resent.Load() && info.silent(c.before)
+}
+
+func (i *tcpInfo) silent(before *tcpInfo) bool {
+	return i.DupAcks == before.DupAcks && i.BytesIn == before.BytesIn && i.acked() == before.acked()
+}
+
+func (i *tcpInfo) silentWait() time.Duration {
+	if i.SynRetrans > 0 {
+		// the RTT is a guess, or what Windows remembers of the address
+		return silentWait(0)
+	}
+	return silentWait(i.RttUs)
+}
+
+func watchSilent(raw syscall.RawConn) (wait time.Duration, silent func() bool) {
+	before := connInfo(raw)
+	if before == nil {
+		return 0, nil
+	}
+	return before.silentWait(), func() bool {
+		info := connInfo(raw)
+		return info != nil && info.silent(before)
+	}
 }
 
 // watchDecoy judges the decoy by SIO_TCP_INFO: no data back means the drop broke the
@@ -301,12 +323,7 @@ func (c *decoyConn) watchDecoy() {
 	}
 	acked := false
 	deadline := time.Now().Add(decoyAckWait)
-	rtt := before.RttUs
-	if before.SynRetrans > 0 {
-		// a guess, or what Windows remembers of the address
-		rtt = 0
-	}
-	lost := time.Now().Add(silentWait(rtt))
+	lost := time.Now().Add(before.silentWait())
 	for wait := 5 * time.Millisecond; ; wait = min(2*wait, 100*time.Millisecond) {
 		info := connInfo(c.raw)
 		if info == nil {

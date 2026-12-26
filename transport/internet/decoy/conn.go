@@ -117,6 +117,22 @@ func (c *decoyConn) giveUp() {
 	c.Close()
 }
 
+// CloseSilent is giveUp for embed, which has no decoyConn. Called before the first bytes go out,
+// it closes conn after silentWait when nothing came back.
+func CloseSilent(ctx context.Context, conn net.Conn, raw syscall.RawConn) {
+	wait, silent := watchSilent(raw)
+	if silent == nil {
+		return
+	}
+	time.AfterFunc(wait, func() {
+		if silent() {
+			Count("noreply")
+			errors.LogWarning(ctx, "Decoy222 embed: closed the connection to ", conn.RemoteAddr(), ", no answer after the decoy")
+			conn.Close()
+		}
+	})
+}
+
 func ttlSockopt(ipv6 bool) (level, opt int) {
 	if ipv6 {
 		return syscall.IPPROTO_IPV6, syscall.IPV6_UNICAST_HOPS

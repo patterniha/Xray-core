@@ -196,11 +196,31 @@ var md5Supported = sync.OnceValue(func() bool {
 	return setMD5(fd, net.IP{127, 0, 0, 1}, md5Key) == nil
 })
 
+// countsBytes: kernels before 4.1 do not, every connection would look silent.
+func countsBytes(info *unix.TCPInfo) bool { return info != nil && info.Bytes_acked != 0 }
+
+// silentSince: nothing came back since before, not even a SACK. Kernels before 4.18 have no
+// Delivered.
+func silentSince(before, info *unix.TCPInfo) bool {
+	return info.Bytes_acked == before.Bytes_acked && info.Bytes_received == before.Bytes_received &&
+		info.Delivered == before.Delivered && info.Sacked == 0
+}
+
+func watchSilent(raw syscall.RawConn) (wait time.Duration, silent func() bool) {
+	before := tcpInfo(raw)
+	if !countsBytes(before) {
+		return 0, nil
+	}
+	return silentWait(before.Rtt), func() bool {
+		info := tcpInfo(raw)
+		return info != nil && silentSince(before, info)
+	}
+}
+
 // No retransmit by the time the stream is acked up to c.end means the server acked the
 // decoy itself.
 func (c *decoyConn) watchDecoy(before *unix.TCPInfo) {
-	// kernels before 4.1 do not count bytes, every connection would look silent
-	if before == nil || before.Bytes_acked == 0 {
+	if !countsBytes(before) {
 		return
 	}
 	last := before
@@ -226,9 +246,7 @@ func (c *decoyConn) watchDecoy(before *unix.TCPInfo) {
 		if gone || info.State == unix.BPF_TCP_CLOSE {
 			return
 		}
-		// not even a SACK: kernels before 4.18 have no Delivered
-		if time.Now().After(lost) && info.Bytes_acked == before.Bytes_acked && info.Bytes_received == before.Bytes_received &&
-			info.Delivered == before.Delivered && info.Sacked == 0 {
+		if time.Now().After(lost) && silentSince(before, info) {
 			c.giveUp()
 			return
 		}

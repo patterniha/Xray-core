@@ -77,6 +77,7 @@ func (c *embedConn) Write(p []byte) (int, error) {
 	if err != nil {
 		return c.withoutDecoy(p, n, "can't set the TTL: "+err.Error())
 	}
+	decoy.CloseSilent(c.ctx, c.Conn, raw)
 	_, err = c.Conn.Write(p[:at])
 	if err == nil && !waitSent(raw, uint64(at)) {
 		errors.LogWarning(c.ctx, "Decoy222 embed: low TTL part not sent within 1ms")
