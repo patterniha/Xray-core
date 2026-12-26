@@ -199,7 +199,8 @@ var md5Supported = sync.OnceValue(func() bool {
 // No retransmit by the time the stream is acked up to c.end means the server acked the
 // decoy itself.
 func (c *decoyConn) watchDecoy(before *unix.TCPInfo) {
-	if before == nil {
+	// kernels before 4.1 do not count bytes, every connection would look silent
+	if before == nil || before.Bytes_acked == 0 {
 		return
 	}
 	last := before
