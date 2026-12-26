@@ -42,17 +42,30 @@ func (c *decoyConn) RawConn() net.Conn { return c.Conn }
 func (c *decoyConn) SyscallConn() (syscall.RawConn, error) { return c.raw, nil }
 
 func (c *decoyConn) Write(p []byte) (int, error) {
-	if c.phase.CompareAndSwap(0, 1) {
-		return c.spoof(p, 0, true)
+	phase, before := c.phase.Load(), len(c.held)
+	if phase == 2 || len(p) == 0 || phase == 1 && before == 0 && isChangeCipherSpec(p) {
+		return c.Conn.Write(p)
 	}
-	// the second ClientHello, after a HelloRetryRequest
-	if c.phase.Load() == 1 && !isChangeCipherSpec(p) {
-		c.phase.Store(2)
-		if at := secondHelloAt(p); at >= 0 {
-			return c.spoof(p, at, false)
-		}
+	c.held = append(c.held, p...)
+	b, at := c.held, 0
+	if phase == 1 && len(b) >= 6 && isChangeCipherSpec(b[:6]) {
+		at = 6
 	}
-	return c.Conn.Write(p)
+	// freedom writes what it reads from the app's connection, often one packet of a ClientHello at a time
+	if partialHello(b[at:]) {
+		return len(p), nil
+	}
+	c.held = nil
+	c.phase.Store(phase + 1)
+	var n int
+	var err error
+	// the second ClientHello comes after a HelloRetryRequest
+	if phase == 0 || secondHelloAt(b) >= 0 {
+		n, err = c.spoof(b, at, phase == 0)
+	} else {
+		n, err = c.Conn.Write(b)
+	}
+	return max(0, n-before), err
 }
 
 func (c *decoyConn) unchanged(p []byte, why string) (int, error) {

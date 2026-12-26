@@ -608,6 +608,12 @@ func isChangeCipherSpec(p []byte) bool {
 	return len(p) == 6 && p[0] == 0x14 && p[3] == 0 && p[4] == 1
 }
 
+// partialHello: b is the start of a ClientHello record, a later write brings the rest.
+func partialHello(b []byte) bool {
+	return len(b) > 0 && b[0] == tlsHandshakeRecord && (len(b) == 1 || b[1] == 3) &&
+		(len(b) <= tlsRecordHeader || b[tlsRecordHeader] == tlsClientHello && len(b) < tlsRecordEnd(b))
+}
+
 func secondHelloAt(p []byte) int {
 	at := 0
 	if len(p) > 6 && isChangeCipherSpec(p[:6]) {

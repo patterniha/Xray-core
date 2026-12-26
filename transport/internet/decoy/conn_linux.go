@@ -62,6 +62,7 @@ type decoyConn struct {
 	controllers []Controller
 	key         string
 	phase       atomic.Int32
+	held        []byte
 	drop        decoyDrop
 	end         int
 	sent        time.Time
