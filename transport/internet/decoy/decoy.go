@@ -149,7 +149,11 @@ func Parse(spec string) (*Option, bool) {
 	if o.method == decoyHex {
 		raw, err := hex.DecodeString(strings.TrimPrefix(name, "0x"))
 		o.raw, o.fresh = raw, freshSpans(raw)
-		return o, err == nil && len(raw) >= firstCut
+		if _, ttl := parseDrop(name); ttl && len(raw) == 1 && !explicitDrop {
+			// hex.17 is a TTL without a decoy, hex.0x17 is a decoy
+			return nil, false
+		}
+		return o, err == nil && len(raw) > 0
 	}
 	if !validName(name) || !explicitDrop && !strings.Contains(name, ".") {
 		return nil, false
@@ -173,6 +177,14 @@ func (o *Option) Strict() bool { return o.strict }
 func (o *Option) TransmitFile() bool { return o.transmitFile }
 
 func (o *Option) Method() string { return methods[o.method].word }
+
+// Warning is what the user should know about a valid dialMode, or "".
+func (o *Option) Warning() string {
+	if o.method == decoyHex && len(o.raw) < firstCut {
+		return "with a hex decoy under 11 bytes the packet after it can't begin with a TLS record, some firewalls may block that"
+	}
+	return ""
+}
 
 func (o *Option) Drop() string { return o.drop.String() }
 
@@ -256,9 +268,13 @@ func swapPlan(data []byte, start, end int, o *decoyOption) decoyPlan {
 // too. They skip a ClientHello that goes on past the end of its record, as in the first part,
 // but when the rest needs a second packet, they read that one as a list of extensions.
 // A ClientHello that is not longer than the decoy gets more cuts before the decoy's end, each
-// makes it a record header longer.
+// makes it a record header longer. A very short hex decoy leaves no room for a record before its
+// end, then only the name is cut.
 func frame(data []byte, start, end, n int) []byte {
 	name, early := (start+end)/2, max(0, n-tlsRecordEnd(data)+tlsRecordHeader)/tlsRecordHeader
+	if n < firstCut {
+		return tlsRecordSplit(data, name)
+	}
 	if early == 0 && name < n {
 		early = 1
 	}

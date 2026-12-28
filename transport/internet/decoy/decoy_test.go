@@ -78,16 +78,16 @@ func TestParse(t *testing.T) {
 		{"auto.hostname.md5.example.com", decoyOption{decoy: "hostname.md5.example.com"}},
 		{"clienthello.auto.hello.com", decoyOption{decoy: "hello.com"}},
 		{"strict.fullhello.17.chatgpt.com", decoyOption{method: decoySwap, drop: ttl(17), strict: true, decoy: "chatgpt.com"}},
-		{"hex.474554202F20485454502F", decoyOption{method: decoyHex}},
-		{"hex.0x474554202f20485454502f", decoyOption{method: decoyHex}},
-		{"hex.17.474554202F20485454502F", decoyOption{method: decoyHex, drop: ttl(17)}},
-		{"strict.hex.md5.0x474554202F20485454502F", decoyOption{method: decoyHex, drop: decoyDrop{kind: dropMD5}, strict: true}},
+		{"hex.474554202F20", decoyOption{method: decoyHex}},
+		{"hex.0x474554202f20", decoyOption{method: decoyHex}},
+		{"hex.17.474554202F20", decoyOption{method: decoyHex, drop: ttl(17)}},
+		{"strict.hex.md5.0x474554202F20", decoyOption{method: decoyHex, drop: decoyDrop{kind: dropMD5}, strict: true}},
 	} {
 		got, ok := Parse(c.spec)
 		if !ok || got.method != c.want.method || got.drop != c.want.drop || got.strict != c.want.strict || got.decoy != c.want.decoy {
 			t.Errorf("%s: got %+v, %v", c.spec, got, ok)
 		}
-		if ok && got.method == decoyHex && string(got.raw) != "GET / HTTP/" {
+		if ok && got.method == decoyHex && string(got.raw) != "GET / " {
 			t.Errorf("%s: raw %q", c.spec, got.raw)
 		}
 	}
@@ -96,7 +96,7 @@ func TestParse(t *testing.T) {
 		"0.a.com", "256.a.com", "+5.a.com", "017.a.com",
 		"auto-ipopt.chatgpt.com", "hellostart.auto.chatgpt.com", "hostname.17.chatgpt.com", "embed.auto-ipopt.a.com", "get.auto-ipopt.a.com",
 		"embed.md5.a.com", "embed.ipopt.a.com",
-		"hex.0x47455", "hex.0xzz", "hex.0x", "hex.SSH-2.0-OpenSSH", "hex.auto.4745542", "hex.auto.474554202F2048545450", "hex.auto.chatgpt.com", "hex.auto.",
+		"hex.0x47455", "hex.0xzz", "hex.0x", "hex.SSH-2.0-OpenSSH", "hex.auto.4745542", "hex.17", "hex.17.", "hex.auto.chatgpt.com", "hex.auto.",
 		"auto.1.2.3.4", "auto.a.com.", "auto.a b.com", "auto.a..com", "auto.a_b.com",
 		"auto." + strings.Repeat("a", 64) + ".com", "auto." + strings.Repeat("a.", 127) + "com",
 	} {
@@ -111,7 +111,7 @@ func TestOptionAccessors(t *testing.T) {
 		{"chess.com", "hello", "auto"},
 		{"fullhello.17.chess.com", "swap", "ttl 17"},
 		{"get.ipopt.chess.com", "get", "ipopt"},
-		{"hex.md5.474554202F20485454502F", "hex", "md5"},
+		{"hex.md5.474554202F20", "hex", "md5"},
 	} {
 		o, _ := Parse(c.spec)
 		if o.Method() != c.method || o.Drop() != c.drop {

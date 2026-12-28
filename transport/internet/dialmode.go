@@ -55,7 +55,8 @@ const dialModeSeparator = ";"
 // some firewalls want another TLS record after it, and in the middle of the real server name,
 // because others read the later packets too. A ClientHello that is not longer than the decoy
 // gets more cuts, each makes it 5 bytes longer. get and post don't cut, some servers refuse a
-// ClientHello in more than one record. A hex decoy has 11 bytes or more.
+// ClientHello in more than one record. A hex decoy under 11 bytes leaves no room for a record
+// where it ends, then only the name is cut.
 //
 // Not with "oob" or "ttl", and not under a finalmask that splits the ClientHello (fragment).
 const (
@@ -124,7 +125,7 @@ func parseDialMode(dialMode string) (*dialModeOptions, error) {
 	for _, entry := range strings.Split(dialMode, dialModeSeparator) {
 		if value, ok := strings.CutPrefix(entry, decoy222DialModeName+"."); ok {
 			if opts.fakeSni, ok = decoy.Parse(value); !ok || seen[decoy222DialModeName] {
-				return nil, errors.New(`invalid dialMode, want "Decoy222.[strict.][transmitfile.][hello|swap|hex|get|post|embed.][1..255|ipopt|md5.]<name or hex>" once, hex of 11 bytes or more: `, dialMode)
+				return nil, errors.New(`invalid dialMode, want "Decoy222.[strict.][transmitfile.][hello|swap|hex|get|post|embed.][1..255|ipopt|md5.]<name or hex>" once: `, dialMode)
 			}
 			seen[decoy222DialModeName] = true
 			continue

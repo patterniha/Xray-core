@@ -51,11 +51,7 @@ func hexDialMode(text string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("bad escape in %q", text)
 	}
-	mode := "Decoy222.hex.0x" + hex.EncodeToString([]byte(raw))
-	if _, err := internet.CheckDialMode(mode); err != nil {
-		return "", fmt.Errorf("%q is too short for a decoy, it needs 11 bytes", text)
-	}
-	return mode, nil
+	return "Decoy222.hex.0x" + hex.EncodeToString([]byte(raw)), nil
 }
 
 func executeDecoy(cmd *base.Command, args []string) {
@@ -117,6 +113,9 @@ func describeDecoy(w io.Writer, dialMode string) error {
 	fmt.Fprintln(w, "drop:", o.Drop())
 	if name := o.EmbedName(); name != "" {
 		fmt.Fprintln(w, "decoy name:", name)
+	}
+	if warning := o.Warning(); warning != "" {
+		fmt.Fprintln(w, "warning:", warning)
 	}
 	return nil
 }

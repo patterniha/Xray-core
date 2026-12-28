@@ -225,6 +225,8 @@ func (c *SocketConfig) Build() (*internet.SocketConfig, error) {
 			return nil, errors.New(`dialMode "Decoy222" can't be combined with tcpFastOpen or tcpMptcp`)
 		case c.DialerProxy != "":
 			errors.LogWarning(context.Background(), `dialMode "Decoy222" does nothing on an outbound with dialerProxy "`, c.DialerProxy, `": set it on that outbound`)
+		case decoyOpt.Warning() != "":
+			errors.LogWarning(context.Background(), `dialMode "Decoy222": `, decoyOpt.Warning())
 		}
 	}
 
