@@ -243,17 +243,10 @@ func swapPlan(data []byte, start, end int, o *decoyOption) decoyPlan {
 	if len(data) < recEnd || recEnd < tlsHelloEnd(data) {
 		return decoyPlan{why: "swap: the ClientHello is not one whole record"}
 	}
-	cut, last := end+bytesAfterName, recEnd-tlsRecordHeader
-	if cut >= last {
-		cut = (start + end) / 2
-	}
+	whole := append(head, data[end:recEnd]...)
 	// the last few bytes go out as a record of their own after the decoy: some filters
 	// keep the first copy of a hello until bytes past it arrive, and put it back into a resend
-	framed := tlsRecordSplit(data, cut, last)
-	if framed == nil {
-		return decoyPlan{why: "swap: the ClientHello is too short to frame"}
-	}
-	whole := append(head, data[end:recEnd]...)
+	framed := frame(data, start, end, recEnd)
 	return decoyPlan{real: framed[:recEnd], decoy: whole, tail: framed[recEnd:], how: "swap"}
 }
 
@@ -335,7 +328,6 @@ const (
 	sniLengthAt        = 2
 	sniListLengthAt    = 4
 	sniNameLengthAt    = 7
-	bytesAfterName     = 16
 	// Windows and old OpenSSL servers refuse a first record under 6 bytes
 	firstCut = tlsRecordHeader + 6
 )

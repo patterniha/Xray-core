@@ -51,8 +51,8 @@ const dialModeSeparator = ";"
 // "Decoy222.chatgpt.com", "Decoy222.swap.17.chatgpt.com". On Windows as administrator the
 // decoy goes by the WinDivert driver xray carries (x86 only), which md5 needs; transmitfile
 // keeps it on the TransmitFile method used without administrator rights.
-// hello and hex cut the real ClientHello into TLS records: where the decoy ends, because some
-// firewalls want another TLS record after it, and in the middle of the real server name,
+// hello, swap and hex cut the real ClientHello into TLS records: where the decoy ends, because
+// some firewalls want another TLS record after it, and in the middle of the real server name,
 // because others read the later packets too. A ClientHello that is not longer than the decoy
 // gets more cuts, each makes it 5 bytes longer. get and post don't cut, some servers refuse a
 // ClientHello in more than one record. A hex decoy has 11 bytes or more.
