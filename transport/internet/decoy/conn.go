@@ -24,12 +24,15 @@ const (
 	decoyAckWait    = 5 * time.Second
 	decoySettle     = 30 * time.Millisecond
 	decoySettleMost = 500 * time.Millisecond
-	hopLast         = 30
 	hopWait         = 500 * time.Millisecond
 	hopWaitMost     = 2500 * time.Millisecond
 )
 
-var hopCoarse = []int{4, 8, 12, 16, 20, 24}
+var (
+	hopCoarse = []int{4, 8, 12, 16, 20, 24}
+	// for servers farther than those. Linux and Android send their packets with TTL 64
+	hopFar = []int{28, 32, 36, 40, 48, 64}
+)
 
 var ipOptionNops = []byte{1, 1, 1, 1}
 
@@ -215,28 +218,29 @@ func measureHop(ctx context.Context, raw syscall.RawConn, local net.Addr, remote
 	return searchHop(near, func(ttls []int) int { return hopRound(context.WithoutCancel(ctx), rtt, ttls, dial) })
 }
 
-// searchHop finds the lowest TTL that completes: a coarse round, then the TTLs up to its
-// answer. round gives the lowest TTL of its list that connected, 0 when none did. Most servers
-// are as far as the last one, near, and one round of three probes confirms that. One probe lost
-// never gives a decoy that reaches the server.
+// searchHop finds the lowest TTL that completes: a coarse round, another one for a far server,
+// then the TTLs up to its answer. round gives the lowest TTL of its list that connected, 0 when
+// none did. Most servers are as far as the last one, near, and one round of three probes
+// confirms that. One probe lost never gives a decoy that reaches the server.
 func searchHop(near int, round func(ttls []int) int) int {
-	coarse, hop := slices.Clone(hopCoarse), 0
-	if low := near - ttlMargin; low > 0 {
+	hop, low := 0, near-ttlMargin
+	if low > 0 {
 		if hop = round([]int{low, low, near + 1}); hop == near+1 {
 			return near
 		}
-		// this one is nearer if low connected, else farther
-		coarse = slices.DeleteFunc(coarse, func(ttl int) bool { return (ttl < low) != (hop == low) })
 	}
-	if found := round(coarse); found > 0 {
-		hop = found
-	}
-	if hop == 0 {
-		hop = round([]int{hopLast})
+	// this one is nearer if low connected, else farther
+	nearer := hop > 0
+	for _, coarse := range [][]int{hopCoarse, hopFar} {
+		coarse = slices.DeleteFunc(slices.Clone(coarse), func(ttl int) bool { return (ttl < low) != nearer })
+		if found := round(coarse); found > 0 {
+			hop = found
+			break
+		}
 	}
 	for hop > 0 {
 		below := 0
-		for _, ttl := range hopCoarse {
+		for _, ttl := range slices.Concat(hopCoarse, hopFar) {
 			if ttl < hop {
 				below = ttl
 			}
