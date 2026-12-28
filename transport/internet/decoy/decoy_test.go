@@ -224,7 +224,7 @@ func TestPlanFallbacks(t *testing.T) {
 		ok   bool
 	}{
 		{"hello not whole", h[:len(h)-1], decoyOption{decoy: "a.com"}, "", "hello: the ClientHello is not whole in the write, or too short for the decoy; swap: the ClientHello is not one whole record", false},
-		{"swap with a name the session ID can't absorb", h, decoyOption{method: decoySwap, decoy: long}, "", "swap: the session ID is too short for the longer name", false},
+		{"swap with a name the session ID can't absorb", h, decoyOption{method: decoySwap, decoy: long}, "hello", "swap: the session ID is too short for the longer name", true},
 		{"hex as long as the hello", h, decoyOption{method: decoyHex, raw: make([]byte, len(h))}, "hex", "", true},
 		{"hex too long for the hello", h, decoyOption{method: decoyHex, raw: make([]byte, 6*len(h))}, "", "the ClientHello is not whole in the write, or too short for the hex decoy", false},
 	} {

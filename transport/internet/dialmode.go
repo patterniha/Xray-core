@@ -56,7 +56,8 @@ const dialModeSeparator = ";"
 // because others read the later packets too. A ClientHello that is not longer than the decoy
 // gets more cuts, each makes it 5 bytes longer. get and post don't cut, some servers refuse a
 // ClientHello in more than one record. A hex decoy under 11 bytes leaves no room for a record
-// where it ends, then only the name is cut.
+// where it ends, then only the name is cut. For a ClientHello that does not allow hello or swap
+// the other one is used, unless strict.
 //
 // Not with "oob" or "ttl", and not under a finalmask that splits the ClientHello (fragment).
 const (

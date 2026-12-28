@@ -30,14 +30,15 @@ const (
 
 var methods = [...]struct {
 	word, old string
-	plan      func(data []byte, start, end int, o *decoyOption) decoyPlan
+	// fallback is for a ClientHello that plan can't use
+	plan, fallback func(data []byte, start, end int, o *decoyOption) decoyPlan
 }{
-	decoyHello: {"hello", "clienthello", helloPlan},
-	decoySwap:  {"swap", "fullhello", swapPlan},
-	decoyHex:   {"hex", "", hexPlan},
-	decoyGet:   {"get", "", requestPlan},
-	decoyPost:  {"post", "", requestPlan},
-	decoyEmbed: {"embed", "", nil},
+	decoyHello: {"hello", "clienthello", helloPlan, swapPlan},
+	decoySwap:  {"swap", "fullhello", swapPlan, helloPlan},
+	decoyHex:   {"hex", "", hexPlan, nil},
+	decoyGet:   {"get", "", requestPlan, nil},
+	decoyPost:  {"post", "", requestPlan, nil},
+	decoyEmbed: {"embed", "", nil, nil},
 }
 
 func methodByWord(word string) (decoyMethod, bool) {
@@ -234,16 +235,16 @@ func buildDecoyPlan(data []byte, o *decoyOption) (decoyPlan, bool) {
 	if !ok {
 		return decoyPlan{why: "the write is no whole ClientHello with a server name (a mask above split or prefixed it?)"}, false
 	}
-	p := methods[o.method].plan(data, start, end, o)
-	return p, len(p.real) > 0
-}
-
-func fellBack(p decoyPlan, why string) decoyPlan {
-	if p.why != "" {
-		why += "; " + p.why
+	m := methods[o.method]
+	p := m.plan(data, start, end, o)
+	if len(p.real) == 0 && m.fallback != nil {
+		why := p.why
+		if p = m.fallback(data, start, end, o); p.why != "" {
+			why += "; " + p.why
+		}
+		p.why = why
 	}
-	p.why = why
-	return p
+	return p, len(p.real) > 0
 }
 
 func swapPlan(data []byte, start, end int, o *decoyOption) decoyPlan {
@@ -302,7 +303,7 @@ func helloPlan(data []byte, start, end int, o *decoyOption) decoyPlan {
 	decoy := ClientHello(o.decoy, utls.HelloChrome_120, o.least, below)
 	framed := frame(data, start, end, len(decoy))
 	if framed == nil {
-		return fellBack(swapPlan(data, start, end, o), "hello: the ClientHello is not whole in the write, or too short for the decoy")
+		return decoyPlan{why: "hello: the ClientHello is not whole in the write, or too short for the decoy"}
 	}
 	return decoyPlan{real: framed[:len(decoy)], decoy: decoy, tail: framed[len(decoy):], how: "hello"}
 }
