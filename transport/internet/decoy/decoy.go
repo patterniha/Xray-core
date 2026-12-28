@@ -302,7 +302,7 @@ func helloPlan(data []byte, start, end int, o *decoyOption) decoyPlan {
 	}
 	decoy := ClientHello(o.decoy, utls.HelloChrome_120, o.least, below)
 	framed := frame(data, start, end, len(decoy))
-	if framed == nil {
+	if decoy == nil || framed == nil {
 		return decoyPlan{why: "hello: the ClientHello is not whole in the write, or too short for the decoy"}
 	}
 	return decoyPlan{real: framed[:len(decoy)], decoy: decoy, tail: framed[len(decoy):], how: "hello"}
