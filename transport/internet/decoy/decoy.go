@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"expvar"
-	"math"
 	gonet "net"
 	"strconv"
 	"strings"
@@ -293,14 +292,9 @@ func frame(data []byte, start, end, n int) []byte {
 }
 
 // helloPlan's decoy is Chrome 120's ClientHello: without a post-quantum key share it fits in
-// one packet. A decoy shorter than the real ClientHello needs the fewest cuts.
+// one packet.
 func helloPlan(data []byte, start, end int, o *decoyOption) decoyPlan {
-	below := tlsRecordEnd(data)
-	// Chrome pads a shorter ClientHello to 517 bytes
-	if below <= max(517, o.least) {
-		below = math.MaxInt
-	}
-	decoy := ClientHello(o.decoy, utls.HelloChrome_120, o.least, below)
+	decoy := ClientHello(o.decoy, utls.HelloChrome_120, o.least)
 	framed := frame(data, start, end, len(decoy))
 	if decoy == nil || framed == nil {
 		return decoyPlan{why: "hello: the ClientHello is not whole in the write, or too short for the decoy"}
@@ -492,10 +486,9 @@ func tlsRecordSplit(data []byte, cuts ...int) []byte {
 	return append(out, data[end:]...)
 }
 
-// ClientHello is a ClientHello of fingerprint id for name: of 24 the first one that is shorter
-// than below, has least bytes or more and has name early enough to be in the first packet, or
-// else the last one.
-func ClientHello(name string, id utls.ClientHelloID, least, below int) (hello []byte) {
+// ClientHello is a ClientHello of fingerprint id for name: of 24 the first one that has least
+// bytes or more and name early enough to be in the first packet, or else the last one.
+func ClientHello(name string, id utls.ClientHelloID, least int) (hello []byte) {
 	for range 24 {
 		u := utls.UClient(nil, &utls.Config{ServerName: name, InsecureSkipVerify: true}, id)
 		if u.BuildHandshakeState() != nil {
@@ -503,7 +496,7 @@ func ClientHello(name string, id utls.ClientHelloID, least, below int) (hello []
 		}
 		raw := u.HandshakeState.Hello.Raw
 		hello = append([]byte{0x16, 3, 1, byte(len(raw) >> 8), byte(len(raw))}, raw...)
-		if len(hello) >= least && len(hello) < below && bytes.Index(hello, []byte(name)) < 1000 {
+		if len(hello) >= least && bytes.Index(hello, []byte(name)) < 1000 {
 			break
 		}
 		id.Seed = nil // a new shape for the randomized fingerprints

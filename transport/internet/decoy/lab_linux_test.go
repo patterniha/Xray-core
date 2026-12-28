@@ -14,7 +14,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
-	"math"
 	"math/big"
 	gonet "net"
 	"os"
@@ -210,7 +209,7 @@ func TestDecoyLab(t *testing.T) {
 	}
 	drain()
 
-	hexHello := ClientHello(labAllowed, utls.HelloChrome_120, 0, math.MaxInt)
+	hexHello := ClientHello(labAllowed, utls.HelloChrome_120, 0)
 	type scenario struct {
 		mode, addr, noMemfd string
 		conns               int

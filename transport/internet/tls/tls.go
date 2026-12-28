@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
-	"math"
 	"math/big"
 	"slices"
 	"sync/atomic"
@@ -226,7 +225,7 @@ func EmbedDecoy(c net.Conn, u *utls.UConn) {
 			// BuildHandshakeState sets NextProtos to the fingerprint's ALPN, which WebsocketHandshakeContext reads.
 			config := *utils.AccessField[*utls.Config](u, "config")
 			defer func(protos []string) { config.NextProtos = protos }(config.NextProtos)
-			hello := decoy.ClientHello(d.DecoyName(), id, 0, math.MaxInt)
+			hello := decoy.ClientHello(d.DecoyName(), id, 0)
 			if hello == nil || u.BuildHandshakeState() != nil {
 				return
 			}

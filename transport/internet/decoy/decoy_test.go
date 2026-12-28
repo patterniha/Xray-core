@@ -3,7 +3,6 @@ package decoy
 import (
 	"bytes"
 	"encoding/hex"
-	"math"
 	"strings"
 	"testing"
 
@@ -12,7 +11,7 @@ import (
 
 func hello(t *testing.T, name string) []byte {
 	t.Helper()
-	h := ClientHello(name, utls.HelloIOS_12_1, 0, math.MaxInt)
+	h := ClientHello(name, utls.HelloIOS_12_1, 0)
 	if h == nil {
 		t.Fatal("no ClientHello")
 	}
@@ -249,7 +248,7 @@ func TestSwapPlanSendsAWholeDecoyThenARecord(t *testing.T) {
 
 func TestHexClientHelloIsFreshPerConnection(t *testing.T) {
 	real := hello(t, "real.example.org")
-	small := ClientHello("a.com", utls.HelloChrome_120, 0, math.MaxInt)
+	small := ClientHello("a.com", utls.HelloChrome_120, 0)
 	o, _ := Parse("hex.auto." + hex.EncodeToString(small))
 	a, _ := buildDecoyPlan(real, o)
 	b, _ := buildDecoyPlan(real, o)
