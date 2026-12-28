@@ -4,18 +4,15 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/tls"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"expvar"
-	"io"
+	"math"
 	gonet "net"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
-	"time"
 
 	utls "github.com/refraction-networking/utls"
 )
@@ -97,7 +94,6 @@ type decoyOption struct {
 	decoy  string
 	raw    []byte
 	fresh  [][2]int
-	hello  func(name string, below int) []byte
 	// Windows: TransmitFile even as administrator, no WinDivert
 	transmitFile bool
 	// how the real ClientHello is cut into TLS records, a word of cutWords or "" for cut4
@@ -274,52 +270,48 @@ func swapPlan(data []byte, start, end int, o *decoyOption) decoyPlan {
 	return decoyPlan{real: framed[:recEnd], decoy: whole, tail: framed[recEnd:], how: "swap"}
 }
 
-// frame cuts the real ClientHello into TLS records for a decoy of n bytes. The first cut is
-// where the decoy ends: some filters drop the connection unless a record header follows the
-// decoy's record. The name cut is in the middle of the real name: other filters read the later
-// packets too. They skip a ClientHello that goes on past the end of its record, as in the first
-// part, but when the rest needs a second packet, they read that one as a list of extensions.
+// frame cuts the real ClientHello into TLS records for a decoy of n bytes. One cut is where the
+// decoy ends: some filters drop the connection unless a record header follows the decoy's
+// record. The name cut is in the middle of the real name: other filters read the later packets
+// too. They skip a ClientHello that goes on past the end of its record, as in the first part,
+// but when the rest needs a second packet, they read that one as a list of extensions.
+// A ClientHello that is not longer than the decoy gets more cuts before the decoy's end, each
+// makes it a record header longer.
 func (o *decoyOption) frame(data []byte, start, end, n int) []byte {
-	if n >= tlsRecordEnd(data) {
-		return nil
+	// Windows and old OpenSSL servers refuse a first record under 6 bytes
+	const firstCut = tlsRecordHeader + 6
+	name, early := (start+end)/2, max(0, n-tlsRecordEnd(data)+tlsRecordHeader)/tlsRecordHeader
+	if n < firstCut {
+		return tlsRecordSplit(data, name)
 	}
-	name, last := (start+end)/2, n-tlsRecordHeader
-	switch {
-	case start >= n:
-		return tlsRecordSplit(data, n, name)
-	case o.cut == "cut3", end > n:
-		return tlsRecordSplit(data, n)
-	case name >= last:
-		// the name ends with the decoy, no room for both: a cut before its extension moves the
-		// first cut into the name
-		name = start - sniNameAt
+	if early == 0 && name < n && o.cut != "cut3" {
+		early = 1
 	}
-	// the header of the name cut moves the rest on
-	return tlsRecordSplit(data, name, last)
+	// the headers of the early cuts move the rest on
+	last := n - early*tlsRecordHeader
+	var cuts []int
+	for at := max(min(name-early/2, last-early), firstCut); len(cuts) < early; at++ {
+		cuts = append(cuts, at)
+	}
+	cuts = append(cuts, last)
+	if name > last {
+		cuts = append(cuts, name)
+	}
+	return tlsRecordSplit(data, cuts...)
 }
 
 // helloPlan's decoy is Chrome 120's ClientHello: without a post-quantum key share it fits in
-// one packet. A real ClientHello that is not longer gets a decoy of its own fingerprint, or
-// the small one where that is not shorter either.
+// one packet. A decoy shorter than the real ClientHello needs the fewest cuts.
 func helloPlan(data []byte, start, end int, o *decoyOption) decoyPlan {
-	var decoy []byte
 	below := tlsRecordEnd(data)
 	// Chrome pads a shorter ClientHello to 517 bytes
-	if below > 517 {
-		decoy = ClientHello(o.decoy, utls.HelloChrome_120, o.least, below)
+	if below <= max(517, o.least) {
+		below = math.MaxInt
 	}
-	if decoy == nil && o.hello != nil {
-		decoy = o.hello(o.decoy, below)
-	}
-	if decoy == nil || len(decoy) >= below {
-		var err error
-		if decoy, err = freshHello(o.decoy); err != nil {
-			return decoyPlan{why: "hello: no decoy ClientHello, " + err.Error()}
-		}
-	}
+	decoy := ClientHello(o.decoy, utls.HelloChrome_120, o.least, below)
 	framed := o.frame(data, start, end, len(decoy))
 	if framed == nil {
-		return fellBack(swapPlan(data, start, end, o), "hello: the ClientHello is not whole in the write, or not longer than the decoy")
+		return fellBack(swapPlan(data, start, end, o), "hello: the ClientHello is not whole in the write, or too short for the decoy")
 	}
 	return decoyPlan{real: framed[:len(decoy)], decoy: decoy, tail: framed[len(decoy):], how: "hello"}
 }
@@ -327,7 +319,7 @@ func helloPlan(data []byte, start, end int, o *decoyOption) decoyPlan {
 func hexPlan(data []byte, start, end int, o *decoyOption) decoyPlan {
 	framed := o.frame(data, start, end, len(o.raw))
 	if framed == nil {
-		return decoyPlan{why: "the hex decoy is not shorter than the ClientHello"}
+		return decoyPlan{why: "the ClientHello is not whole in the write, or too short for the hex decoy"}
 	}
 	n := len(o.raw)
 	return decoyPlan{real: framed[:n], decoy: refreshed(o.raw, o.fresh), tail: framed[n:], how: "hex"}
@@ -507,65 +499,23 @@ func tlsRecordSplit(data []byte, cuts ...int) []byte {
 	return append(out, data[end:]...)
 }
 
-// ClientHello is a ClientHello of fingerprint id for name, shorter than below, preferably
-// one of at least least bytes with name early enough to be in the first packet.
-func ClientHello(name string, id utls.ClientHelloID, least, below int) (fits []byte) {
+// ClientHello is a ClientHello of fingerprint id for name: of 24 the first one that is shorter
+// than below, has least bytes or more and has name early enough to be in the first packet, or
+// else the last one.
+func ClientHello(name string, id utls.ClientHelloID, least, below int) (hello []byte) {
 	for range 24 {
 		u := utls.UClient(nil, &utls.Config{ServerName: name, InsecureSkipVerify: true}, id)
 		if u.BuildHandshakeState() != nil {
 			break
 		}
 		raw := u.HandshakeState.Hello.Raw
-		hello := append([]byte{0x16, 3, 1, byte(len(raw) >> 8), byte(len(raw))}, raw...)
-		if len(hello) < below {
-			fits = hello
-			if len(hello) >= least && bytes.Index(hello, []byte(name)) < 1000 {
-				break
-			}
+		hello = append([]byte{0x16, 3, 1, byte(len(raw) >> 8), byte(len(raw))}, raw...)
+		if len(hello) >= least && len(hello) < below && bytes.Index(hello, []byte(name)) < 1000 {
+			break
 		}
 		id.Seed = nil // a new shape for the randomized fingerprints
 	}
-	return fits
-}
-
-func smallHello(name string) ([]byte, error) {
-	client, server := gonet.Pipe()
-	defer server.Close()
-	go func() {
-		c := tls.Client(client, &tls.Config{ServerName: name, InsecureSkipVerify: true, CurvePreferences: []tls.CurveID{tls.X25519}, NextProtos: []string{"http/1.1"}})
-		_ = c.Handshake()
-		client.Close()
-	}()
-	_ = server.SetDeadline(time.Now().Add(2 * time.Second))
-	head := make([]byte, tlsRecordHeader)
-	if _, err := io.ReadFull(server, head); err != nil {
-		return nil, err
-	}
-	body := make([]byte, u16(head, 3))
-	if _, err := io.ReadFull(server, body); err != nil {
-		return nil, err
-	}
-	return append(head, body...), nil
-}
-
-type helloTemplate struct {
-	hello []byte
-	fresh [][2]int
-}
-
-var helloTemplates sync.Map
-
-func freshHello(name string) ([]byte, error) {
-	v, ok := helloTemplates.Load(name)
-	if !ok {
-		h, err := smallHello(name)
-		if err != nil {
-			return nil, err
-		}
-		v, _ = helloTemplates.LoadOrStore(name, &helloTemplate{hello: h, fresh: freshSpans(h)})
-	}
-	t := v.(*helloTemplate)
-	return refreshed(t.hello, t.fresh), nil
+	return hello
 }
 
 func freshSpans(h []byte) (spans [][2]int) {

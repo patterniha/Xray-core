@@ -210,9 +210,8 @@ func (c *UConn) ConnectionState() tls.ConnectionState {
 	return state
 }
 
-// EmbedDecoy gives a Decoy222 conn under c a decoy ClientHello in u's fingerprint. For
-// embed it goes inside u's ClientHello as an unknown extension, before a pre_shared_key,
-// which must stay last.
+// EmbedDecoy puts the decoy ClientHello of a Decoy222 embed conn under c, in u's fingerprint,
+// inside u's ClientHello as an unknown extension, before a pre_shared_key, which must stay last.
 func EmbedDecoy(c net.Conn, u *utls.UConn) {
 	id := u.ClientHelloID
 	if id == utls.HelloGolang {
@@ -220,11 +219,6 @@ func EmbedDecoy(c net.Conn, u *utls.UConn) {
 	}
 	for {
 		switch d := c.(type) {
-		case interface {
-			SetDecoyHello(func(name string, below int) []byte)
-		}:
-			d.SetDecoyHello(func(name string, below int) []byte { return decoy.ClientHello(name, id, 0, below) })
-			return
 		case interface {
 			DecoyName() string
 			SetDecoy([]byte)

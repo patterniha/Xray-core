@@ -35,8 +35,6 @@ var ipOptionNops = []byte{1, 1, 1, 1}
 
 func (c *decoyConn) TcpMaskConn() {}
 
-func (c *decoyConn) SetDecoyHello(hello func(name string, below int) []byte) { c.opt.hello = hello }
-
 func (c *decoyConn) RawConn() net.Conn { return c.Conn }
 
 func (c *decoyConn) SyscallConn() (syscall.RawConn, error) { return c.raw, nil }

@@ -14,6 +14,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	gonet "net"
 	"os"
@@ -23,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	utls "github.com/refraction-networking/utls"
 	"golang.org/x/sys/unix"
 )
 
@@ -208,10 +210,7 @@ func TestDecoyLab(t *testing.T) {
 	}
 	drain()
 
-	hexHello, err := freshHello(labAllowed)
-	if err != nil {
-		t.Fatal(err)
-	}
+	hexHello := ClientHello(labAllowed, utls.HelloChrome_120, 0, math.MaxInt)
 	type scenario struct {
 		mode, addr, noMemfd string
 		conns               int
