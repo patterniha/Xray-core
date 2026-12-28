@@ -9,7 +9,7 @@ func TestDescribeDecoy(t *testing.T) {
 	for _, tc := range []struct{ in, want string }{
 		{"Decoy222.strict.swap.17.chess.com", "dialMode: valid\nstrict: true\nmethod: swap\ndrop: ttl 17\ndecoy name: chess.com\n"},
 		{"Decoy222.embed.Chess.com", "dialMode: valid\nstrict: false\nmethod: embed\ndrop: auto\ndecoy name: chess.com\n"},
-		{"Decoy222.hex.md5.160301000401020304", "dialMode: valid\nstrict: false\nmethod: hex\ndrop: md5\n"},
+		{"Decoy222.hex.md5.1603010006010203040506", "dialMode: valid\nstrict: false\nmethod: hex\ndrop: md5\n"},
 		{"Decoy222.256.a.com", ""},
 		{"256.a.com", ""},
 		{"ttl.example.com", "dialMode: valid\nstrict: false\nmethod: hello\ndrop: auto\ndecoy name: ttl.example.com\n"},
@@ -26,11 +26,11 @@ func TestDescribeDecoy(t *testing.T) {
 
 func TestHexDialMode(t *testing.T) {
 	for _, tc := range []struct{ in, want string }{
-		{`SIP/2.0\r\n`, "Decoy222.hex.0x5349502f322e300d0a"},
-		{"GET / \r\n", "Decoy222.hex.0x474554202f200d0a"},
-		{`a "b" \x41`, "Decoy222.hex.0x61202262222041"},
+		{`SIP/2.0 200 OK\r\n`, "Decoy222.hex.0x5349502f322e3020323030204f4b0d0a"},
+		{"GET / HTTP/1.1\r\n", "Decoy222.hex.0x474554202f20485454502f312e310d0a"},
+		{`a "b" \x41 cdef`, "Decoy222.hex.0x612022622220412063646566"},
 		{`bad \q`, ""},
-		{`abcde`, ""},
+		{`abcdefghij`, ""},
 	} {
 		got, err := hexDialMode(tc.in)
 		if err != nil {

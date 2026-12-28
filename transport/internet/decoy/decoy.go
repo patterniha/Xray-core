@@ -96,15 +96,8 @@ type decoyOption struct {
 	fresh  [][2]int
 	// Windows: TransmitFile even as administrator, no WinDivert
 	transmitFile bool
-	// how the real ClientHello is cut into TLS records, a word of cutWords or "" for cut4
-	cut string
 	// the shortest decoy wanted, 0 for any
 	least int
-}
-
-var cutWords = map[string]string{
-	"cut3": "first cut, name cut only when the name comes after it",
-	"cut4": "first cut, name cut always",
 }
 
 type Option = decoyOption
@@ -126,19 +119,16 @@ func Parse(spec string) (*Option, bool) {
 		o.transmitFile = true
 		word, rest, _ = strings.Cut(rest, ".")
 	}
-	if cutWords[word] != "" && strings.Contains(rest, ".") {
-		o.cut = word
-		word, rest, _ = strings.Cut(rest, ".")
-	}
-	if (word == "cut1" || word == "cut2" || word == "hellostart" || word == "hostname") && strings.Contains(rest, ".") {
-		return nil, false
+	switch word {
+	case "cut1", "cut2", "cut3", "cut4", "hellostart", "hostname":
+		// words of older versions, not the start of a name
+		if strings.Contains(rest, ".") {
+			return nil, false
+		}
 	}
 	if m, ok := methodByWord(word); ok && (m == decoyHex || strings.Contains(rest, ".")) {
 		o.method = m
 		word, rest, _ = strings.Cut(rest, ".")
-	}
-	if o.cut != "" && o.method != decoyHello && o.method != decoyHex {
-		return nil, false
 	}
 	name, explicitDrop := word, false
 	if rest != "" {
@@ -159,7 +149,7 @@ func Parse(spec string) (*Option, bool) {
 	if o.method == decoyHex {
 		raw, err := hex.DecodeString(strings.TrimPrefix(name, "0x"))
 		o.raw, o.fresh = raw, freshSpans(raw)
-		return o, err == nil && len(raw) > tlsRecordHeader
+		return o, err == nil && len(raw) >= firstCut
 	}
 	if !validName(name) || !explicitDrop && !strings.Contains(name, ".") {
 		return nil, false
@@ -181,9 +171,6 @@ func (o *Option) Embedded() bool { return o.method == decoyEmbed }
 func (o *Option) Strict() bool { return o.strict }
 
 func (o *Option) TransmitFile() bool { return o.transmitFile }
-
-// Cuts is empty when the dialMode doesn't choose them.
-func (o *Option) Cuts() string { return cutWords[o.cut] }
 
 func (o *Option) Method() string { return methods[o.method].word }
 
@@ -277,14 +264,9 @@ func swapPlan(data []byte, start, end int, o *decoyOption) decoyPlan {
 // but when the rest needs a second packet, they read that one as a list of extensions.
 // A ClientHello that is not longer than the decoy gets more cuts before the decoy's end, each
 // makes it a record header longer.
-func (o *decoyOption) frame(data []byte, start, end, n int) []byte {
-	// Windows and old OpenSSL servers refuse a first record under 6 bytes
-	const firstCut = tlsRecordHeader + 6
+func frame(data []byte, start, end, n int) []byte {
 	name, early := (start+end)/2, max(0, n-tlsRecordEnd(data)+tlsRecordHeader)/tlsRecordHeader
-	if n < firstCut {
-		return tlsRecordSplit(data, name)
-	}
-	if early == 0 && name < n && o.cut != "cut3" {
+	if early == 0 && name < n {
 		early = 1
 	}
 	// the headers of the early cuts move the rest on
@@ -309,7 +291,7 @@ func helloPlan(data []byte, start, end int, o *decoyOption) decoyPlan {
 		below = math.MaxInt
 	}
 	decoy := ClientHello(o.decoy, utls.HelloChrome_120, o.least, below)
-	framed := o.frame(data, start, end, len(decoy))
+	framed := frame(data, start, end, len(decoy))
 	if framed == nil {
 		return fellBack(swapPlan(data, start, end, o), "hello: the ClientHello is not whole in the write, or too short for the decoy")
 	}
@@ -317,7 +299,7 @@ func helloPlan(data []byte, start, end int, o *decoyOption) decoyPlan {
 }
 
 func hexPlan(data []byte, start, end int, o *decoyOption) decoyPlan {
-	framed := o.frame(data, start, end, len(o.raw))
+	framed := frame(data, start, end, len(o.raw))
 	if framed == nil {
 		return decoyPlan{why: "the ClientHello is not whole in the write, or too short for the hex decoy"}
 	}
@@ -354,6 +336,8 @@ const (
 	sniListLengthAt    = 4
 	sniNameLengthAt    = 7
 	bytesAfterName     = 16
+	// Windows and old OpenSSL servers refuse a first record under 6 bytes
+	firstCut = tlsRecordHeader + 6
 )
 
 func u16(b []byte, at int) int { return int(binary.BigEndian.Uint16(b[at:])) }

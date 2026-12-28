@@ -53,7 +53,7 @@ func hexDialMode(text string) (string, error) {
 	}
 	mode := "Decoy222.hex.0x" + hex.EncodeToString([]byte(raw))
 	if _, err := internet.CheckDialMode(mode); err != nil {
-		return "", fmt.Errorf("%q is too short for a decoy", text)
+		return "", fmt.Errorf("%q is too short for a decoy, it needs 11 bytes", text)
 	}
 	return mode, nil
 }
@@ -112,9 +112,6 @@ func describeDecoy(w io.Writer, dialMode string) error {
 	fmt.Fprintln(w, "strict:", o.Strict())
 	if o.TransmitFile() {
 		fmt.Fprintln(w, "transmitfile: true (Windows: no WinDivert)")
-	}
-	if cuts := o.Cuts(); cuts != "" {
-		fmt.Fprintln(w, "cuts:", cuts)
 	}
 	fmt.Fprintln(w, "method:", o.Method())
 	fmt.Fprintln(w, "drop:", o.Drop())
