@@ -76,9 +76,15 @@ func (c *decoyConn) unchanged(p []byte, why string) (int, error) {
 		errors.LogWarning(c.ctx, "Decoy222 strict: closed the connection to ", c.addr, ", ", why)
 		return 0, errors.New("Decoy222 strict: closed the connection to ", c.addr, ", ", why)
 	}
+	n, err := c.Conn.Write(p)
+	if err != nil {
+		// often the server closed the connection before the distance to it was known
+		errors.LogWarning(c.ctx, "Decoy222: nothing sent to ", c.addr, ", ", err)
+		return n, err
+	}
 	Count("unchanged")
 	errors.LogWarning(c.ctx, "Decoy222: sent unchanged to ", c.addr, ", ", why)
-	return c.Conn.Write(p)
+	return n, nil
 }
 
 // A TLS 1.3 ServerHello echoes the session ID of the ClientHello it answers. A TLS 1.2
