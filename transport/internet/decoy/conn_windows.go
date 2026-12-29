@@ -112,6 +112,7 @@ type decoyConn struct {
 	resent      atomic.Bool
 	sid         atomic.Pointer[[]byte]
 	reported    atomic.Bool
+	closing     atomic.Pointer[tcpInfo]
 }
 
 func newDecoyConn(ctx context.Context, conn net.Conn, opt *decoyOption, controllers []Controller) (net.Conn, error) {
@@ -129,6 +130,21 @@ func newDecoyConn(ctx context.Context, conn net.Conn, opt *decoyOption, controll
 		c.key = ttlKey(conn.LocalAddr(), addr)
 	}
 	return c, nil
+}
+
+func (c *decoyConn) Close() error {
+	// a closed socket tells nothing, and a second Close reads nil: keep what the first read
+	if info := connInfo(c.raw); info != nil {
+		c.closing.Store(info)
+	}
+	return c.Conn.Close()
+}
+
+func (c *decoyConn) info() (info *tcpInfo, gone bool) {
+	if info = connInfo(c.raw); info != nil {
+		return info, false
+	}
+	return c.closing.Load(), true
 }
 
 func (c *decoyConn) spoof(p []byte, skip int, first bool) (int, error) {
@@ -326,13 +342,14 @@ func (c *decoyConn) watchDecoy() {
 	deadline := time.Now().Add(decoyAckWait)
 	lost := time.Now().Add(before.silentWait())
 	for wait := 5 * time.Millisecond; ; wait = min(2*wait, 100*time.Millisecond) {
-		info := connInfo(c.raw)
+		info, gone := c.info()
 		if info == nil {
 			return
 		}
-		if !acked && info.InFlight == 0 && info.BytesOut-before.BytesOut >= uint64(c.end) {
+		// only up to c.end: a server that answers the decoy with an alert never acks the rest
+		if !acked && int64(info.acked()-before.acked()) >= int64(c.end) {
 			acked, deadline = true, time.Now().Add(decoyVerdictWait)
-			// all acked with no retransmit: the server took the decoy itself
+			// acked with no retransmit: the server took the decoy itself
 			if info.BytesRetrans == before.BytesRetrans && !c.resent.Load() {
 				c.reportReached()
 			}
@@ -341,6 +358,9 @@ func (c *decoyConn) watchDecoy() {
 			if c.key != "" {
 				ttls.worked(c.key)
 			}
+			return
+		}
+		if gone {
 			return
 		}
 		if info.State != tcpEstablished || !time.Now().Before(deadline) {
