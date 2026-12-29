@@ -88,7 +88,8 @@ func embedDial(t *testing.T, addr, spec string) (net.Conn, *writeLog, func()) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	conn, err := internet.NewEmbedConn(context.Background(), log, opt)
+	redial := func(context.Context) (net.Conn, error) { return net.Dial("tcp", addr) }
+	conn, err := internet.NewEmbedConn(context.Background(), log, opt, redial)
 	if err != nil {
 		t.Fatal(err)
 	}

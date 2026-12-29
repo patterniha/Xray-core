@@ -57,7 +57,8 @@ const dialModeSeparator = ";"
 // gets more cuts, each makes it 5 bytes longer. get and post don't cut, some servers refuse a
 // ClientHello in more than one record. A hex decoy under 11 bytes leaves no room for a record
 // where it ends, then only the name is cut. For a ClientHello that does not allow hello or swap
-// the other one is used, unless strict.
+// the other one is used, unless strict. embed without a TTL begins with 1. When a connection gets
+// no answer, the next one looks for a TTL that works, up to 8.
 //
 // Not with "oob" or "ttl", and not under a finalmask that splits the ClientHello (fragment).
 const (

@@ -80,7 +80,10 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
 		}
 		var wrapped net.Conn
 		if dialOpts.fakeSni.Embedded() {
-			wrapped, err = newEmbedConn(ctx, conn, dialOpts.fakeSni)
+			wrapped, err = newEmbedConn(ctx, conn, dialOpts.fakeSni, func(ctx context.Context) (net.Conn, error) {
+				server := net.DestinationFromAddr(conn.RemoteAddr())
+				return d.DialInitial(ctx, src, server, sockopt)
+			})
 		} else {
 			ControllersLock.Lock()
 			controllers := slices.Clone(Controllers)
