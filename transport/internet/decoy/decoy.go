@@ -256,6 +256,7 @@ func swapPlan(data []byte, start, end int, o *decoyOption) decoyPlan {
 		return decoyPlan{why: "swap: the ClientHello is not one whole record"}
 	}
 	whole := append(head, data[end:recEnd]...)
+	nameFirst(whole)
 	// the last few bytes go out as a record of their own after the decoy: some filters
 	// keep the first copy of a hello until bytes past it arrive, and put it back into a resend
 	framed := frame(data, start, end, recEnd)
@@ -341,6 +342,8 @@ const (
 	sniNameLengthAt    = 7
 	// Windows and old OpenSSL servers refuse a first record under 6 bytes
 	firstCut = tlsRecordHeader + 6
+	// a name that begins before this is in the first packet. Some firewalls want an allowed one there
+	firstPacket = 1000
 )
 
 func u16(b []byte, at int) int { return int(binary.BigEndian.Uint16(b[at:])) }
@@ -459,6 +462,24 @@ func fakeSNIDecoy(hello []byte, start, end int, name string) (decoy []byte, err 
 	return append(d[:from], d[from+cut:]...), nil
 }
 
+// nameFirst moves a server name that is not in the first packet to the front of the extensions,
+// behind a GREASE one: Chrome sends them in a random order.
+func nameFirst(hello []byte) {
+	start, _, ok := sniSpan(hello)
+	if !ok || start < firstPacket {
+		return
+	}
+	at := start - sniNameAt
+	end := at + tlsExtensionHeader + u16(hello, at+2)
+	to, _ := helloExtensions(hello)
+	if to += 2; u16(hello, to)&0x0f0f == 0x0a0a {
+		to += tlsExtensionHeader + u16(hello, to+2)
+	}
+	name := append([]byte{}, hello[at:end]...)
+	copy(hello[to+len(name):end], hello[to:at])
+	copy(hello[to:], name)
+}
+
 func tlsRecordSplit(data []byte, cuts ...int) []byte {
 	if len(data) <= tlsRecordHeader || data[0] != tlsHandshakeRecord {
 		return nil
@@ -487,7 +508,7 @@ func tlsRecordSplit(data []byte, cuts ...int) []byte {
 }
 
 // ClientHello is a ClientHello of fingerprint id for name: of 24 the first one that has least
-// bytes or more and name early enough to be in the first packet, or else the last one.
+// bytes or more and name in the first packet, or else the last one.
 func ClientHello(name string, id utls.ClientHelloID, least int) (hello []byte) {
 	for range 24 {
 		u := utls.UClient(nil, &utls.Config{ServerName: name, InsecureSkipVerify: true}, id)
@@ -496,7 +517,7 @@ func ClientHello(name string, id utls.ClientHelloID, least int) (hello []byte) {
 		}
 		raw := u.HandshakeState.Hello.Raw
 		hello = append([]byte{0x16, 3, 1, byte(len(raw) >> 8), byte(len(raw))}, raw...)
-		if len(hello) >= least && bytes.Index(hello, []byte(name)) < 1000 {
+		if len(hello) >= least && bytes.Index(hello, []byte(name)) < firstPacket {
 			break
 		}
 		id.Seed = nil // a new shape for the randomized fingerprints
