@@ -9,6 +9,7 @@ import (
 	"errors"
 	"expvar"
 	gonet "net"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -293,9 +294,14 @@ func frame(data []byte, start, end, n int) []byte {
 }
 
 // helloPlan's decoy is Chrome 120's ClientHello: without a post-quantum key share it fits in
-// one packet.
+// one packet. The rest is not longer, so it fits in one too, even while shortResend keeps the
+// packets short: some filters keep the decoy, and put it back into the resend of the first part
+// until they have seen all of the rest.
 func helloPlan(data []byte, start, end int, o *decoyOption) decoyPlan {
-	decoy := ClientHello(o.decoy, utls.HelloChrome_120, o.least)
+	decoy := ClientHello(o.decoy, utls.HelloChrome_120, max(o.least, unpadded))
+	// frame makes two cuts
+	half := min((tlsRecordEnd(data)+1)/2+tlsRecordHeader, onePacket)
+	decoy = fillTicket(decoy, half-len(decoy))
 	framed := frame(data, start, end, len(decoy))
 	if decoy == nil || framed == nil {
 		return decoyPlan{why: "hello: the ClientHello is not whole in the write, or too short for the decoy"}
@@ -312,14 +318,19 @@ func hexPlan(data []byte, start, end int, o *decoyOption) decoyPlan {
 	return decoyPlan{real: framed[:n], decoy: refreshed(o.raw, o.fresh), tail: framed[n:], how: "hex"}
 }
 
-const requestDecoyBytes = 1200
+// onePacket is what every path carries in one packet
+const onePacket = 1200
+
+// unpadded is longer than any ClientHello with Chrome's padding. Chrome pads only short ones, never
+// one with a ticket as long as fillTicket's.
+const unpadded = 522
 
 func requestPlan(data []byte, _, _ int, o *decoyOption) decoyPlan {
 	verb, path, how := "GET", "/", "get"
 	if o.method == decoyPost {
 		verb, path, how = "POST", "/api", "post"
 	}
-	n := min(len(data)-1, requestDecoyBytes)
+	n := min(len(data)-1, onePacket)
 	return decoyPlan{real: data[:n], decoy: requestDecoy(verb, path, o.decoy, n), tail: data[n:], how: how}
 }
 
@@ -340,6 +351,7 @@ const (
 	sniLengthAt        = 2
 	sniListLengthAt    = 4
 	sniNameLengthAt    = 7
+	sessionTicket      = 35
 	// Windows and old OpenSSL servers refuse a first record under 6 bytes
 	firstCut = tlsRecordHeader + 6
 	// a name that begins before this is in the first packet. Some firewalls want an allowed one there
@@ -521,6 +533,28 @@ func ClientHello(name string, id utls.ClientHelloID, least int) (hello []byte) {
 			break
 		}
 		id.Seed = nil // a new shape for the randomized fingerprints
+	}
+	return hello
+}
+
+// fillTicket makes hello n bytes longer with a session ticket, as browsers send one to servers they
+// know.
+func fillTicket(hello []byte, n int) []byte {
+	if n <= 0 || hello == nil {
+		return hello
+	}
+	p, end := helloExtensions(hello)
+	for at := p + 2; at < end; at += tlsExtensionHeader + u16(hello, at+2) {
+		if u16(hello, at) != sessionTicket {
+			continue
+		}
+		// the lengths of the extension, of all of them, of the ClientHello and of its record
+		for _, length := range []int{at + 2, p, tlsRecordHeader + 2, 3} {
+			addU16(hello, length, n)
+		}
+		ticket := make([]byte, n)
+		_, _ = rand.Read(ticket)
+		return slices.Insert(hello, at+tlsExtensionHeader, ticket...)
 	}
 	return hello
 }
