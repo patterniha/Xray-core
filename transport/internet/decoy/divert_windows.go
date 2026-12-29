@@ -265,7 +265,7 @@ func (c *decoyConn) divertSend(real, decoy []byte, drop decoyDrop) (queued bool,
 		}
 		return true, err
 	}
-	c.resendFirst(filter, uint16(local.Port), packets, fakes)
+	c.resendFirst(filter, uint16(local.Port), packets)
 	time.Sleep(divertPause)
 	return true, nil
 }
@@ -297,9 +297,9 @@ func (p *divertPacket) isSACK() bool {
 // the server's ACK stops there, those are missing too: Windows takes them for resent, so they
 // go out from here.
 //
-// As long as the server stays silent the decoy may be lost, so fakes, its packets, go out
-// again: some firewalls hold back the rest until the missing bytes come.
-func (c *decoyConn) resendFirst(filter *windivert.Filter, port uint16, packets, fakes []*divertPacket) {
+// The decoy goes out only once: with servers that never send that SACK, repeating a get or post
+// decoy often made a firewall drop the real first part.
+func (c *decoyConn) resendFirst(filter *windivert.Filter, port uint16, packets []*divertPacket) {
 	before := connInfo(c.raw)
 	last := packets[len(packets)-1]
 	n := len(last.data) - last.ip - last.tcp
@@ -325,7 +325,6 @@ func (c *decoyConn) resendFirst(filter *windivert.Filter, port uint16, packets, 
 		return
 	}
 	rtt := time.Duration(before.RttUs) * time.Microsecond
-	again := max(2*rtt, 100*time.Millisecond)
 	var cut atomic.Pointer[divertPacket]
 	done := make(chan struct{})
 	go func() {
@@ -365,8 +364,7 @@ func (c *decoyConn) resendFirst(filter *windivert.Filter, port uint16, packets, 
 		defer h.Close()
 		// nothing past the first part is sent yet
 		end := before.BytesOut - uint64(before.BytesRetrans)
-		decoyed := time.Now()
-		for deadline := decoyed.Add(decoyAckWait); time.Now().Before(deadline); time.Sleep(resendPoll) {
+		for deadline := time.Now().Add(decoyAckWait); time.Now().Before(deadline); time.Sleep(resendPoll) {
 			info := connInfo(c.raw)
 			if info == nil || info.State != tcpEstablished {
 				break
@@ -377,14 +375,6 @@ func (c *decoyConn) resendFirst(filter *windivert.Filter, port uint16, packets, 
 					_ = p.inject(h)
 				}
 				break
-			}
-			// without a rest there is no SACK to wait for
-			if acked+uint64(info.InFlight) > end && c.silent(info) && time.Since(decoyed) > again {
-				decoyed = time.Now()
-				errors.LogInfo(c.ctx, "Decoy222: no answer from ", c.addr, ", the decoy is sent again")
-				for _, f := range fakes {
-					_ = f.inject(h)
-				}
 			}
 		}
 		_ = h.ShutdownRecv()
