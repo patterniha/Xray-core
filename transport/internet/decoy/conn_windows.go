@@ -201,7 +201,10 @@ func (c *decoyConn) spoof(p []byte, skip int, first bool) (int, error) {
 	case err == nil:
 		if first {
 			Count("sent")
-			go c.watchDecoy()
+			go func() {
+				c.watchDecoy()
+				c.watchLimit("Decoy222")
+			}()
 		}
 		by := ""
 		if divert {
@@ -371,6 +374,33 @@ func (c *decoyConn) watchDecoy() {
 			return
 		}
 		time.Sleep(wait)
+	}
+}
+
+const (
+	keepIdle, keepInterval, keepCount, userTimeout = windows.TCP_KEEPIDLE, windows.TCP_KEEPINTVL, windows.TCP_KEEPCNT, windows.TCP_MAXRTMS
+	// Windows counts what a server sends again like new data: two packets in a second may be that
+	newData = 3000
+	// so it asks healthy servers too, and some lines lose many packets
+	keepLost = 5
+)
+
+type socket = syscall.Handle
+
+func (c *decoyConn) traffic() traffic {
+	info, gone := c.info()
+	if info == nil {
+		return traffic{}
+	}
+	return traffic{
+		confirmed: info.acked(),
+		received:  info.BytesIn,
+		arrived:   info.BytesIn,
+		answers:   uint64(info.DupAcks),
+		resent:    uint64(info.BytesRetrans),
+		waiting:   info.InFlight > 0 && info.SndWnd >= info.InFlight,
+		open:      !gone && info.State == tcpEstablished,
+		ended:     info.State == 0,
 	}
 }
 

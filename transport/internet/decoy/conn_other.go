@@ -14,6 +14,6 @@ func newDecoyConn(context.Context, net.Conn, *decoyOption, []Controller) (net.Co
 	return nil, errors.New("Decoy222 works only on Linux, Android and Windows")
 }
 
-func CloseSilent(context.Context, net.Conn, syscall.RawConn) {}
+func Watch(_ context.Context, conn net.Conn, _ syscall.RawConn) net.Conn { return conn }
 
 func MeasureHop(context.Context, net.Conn, *Option) int { return -1 }

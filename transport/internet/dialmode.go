@@ -59,6 +59,9 @@ const dialModeSeparator = ";"
 // where it ends, then only the name is cut. For a ClientHello that does not allow hello or swap
 // the other one is used, unless strict. embed without a TTL begins with 1. When a connection gets
 // no answer, it looks for a TTL that works, up to 8, and sends the ClientHello again.
+// A firewall that did not see the decoy, or does not allow its name for this IP, may let the
+// handshake through and stop the connection some packets later. Such a connection is closed after
+// 6 to 12 s with a warning, unless tcpUserTimeout is set.
 //
 // Not with "oob" or "ttl", and not under a finalmask that splits the ClientHello (fragment).
 const (

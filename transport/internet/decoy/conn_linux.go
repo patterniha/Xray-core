@@ -161,7 +161,10 @@ func (c *decoyConn) spoof(p []byte, skip int, first bool) (int, error) {
 	sent += len(plan.real)
 	if first {
 		Count("sent")
-		go c.watchDecoy(before)
+		go func() {
+			c.watchDecoy(before)
+			c.watchLimit("Decoy222")
+		}()
 	}
 	if plan.why != "" {
 		errors.LogWarning(c.ctx, "Decoy222: ", plan.how, " decoy sent to ", c.addr, " with ", drop, ", ", plan.why)
@@ -291,6 +294,33 @@ func (c *decoyConn) verdict(before, info *unix.TCPInfo) {
 		time.Sleep(wait)
 		wait = min(2*wait, 5*time.Millisecond)
 		info, gone = c.info()
+	}
+}
+
+const (
+	keepIdle, keepInterval, keepCount, userTimeout = unix.TCP_KEEPIDLE, unix.TCP_KEEPINTVL, unix.TCP_KEEPCNT, unix.TCP_USER_TIMEOUT
+	// what a server sends again counts only as packets
+	newData = 1
+	// each time it does so Linux begins to count again, and it does after 1.2, 2.4 and 4.8 s
+	keepLost = 3
+)
+
+type socket = int
+
+func (c *decoyConn) traffic() traffic {
+	info, gone := c.info()
+	if !countsBytes(info) {
+		return traffic{}
+	}
+	return traffic{
+		confirmed: info.Bytes_acked,
+		received:  info.Bytes_received,
+		arrived:   uint64(info.Data_segs_in),
+		answers:   uint64(info.Segs_in - info.Data_segs_in),
+		resent:    uint64(info.Total_retrans),
+		waiting:   info.Retransmits > 0, // not while the server has no room
+		open:      !gone && info.State == unix.BPF_TCP_ESTABLISHED,
+		ended:     info.State == unix.BPF_TCP_CLOSE,
 	}
 }
 

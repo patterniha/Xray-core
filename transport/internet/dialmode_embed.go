@@ -285,7 +285,9 @@ func (c *embedConn) Write(p []byte) (int, error) {
 		c.hello, c.sent = bytes.Clone(p), time.Now()
 	}
 	if c.redial != nil { // else this is a try
-		decoy.CloseSilent(c.ctx, c.Conn, raw)
+		c.access.Lock()
+		c.Conn = decoy.Watch(c.ctx, c.Conn, raw)
+		c.access.Unlock()
 	}
 	_, err = c.Conn.Write(p[:at])
 	if err == nil && !waitSent(raw, uint64(at)) {
