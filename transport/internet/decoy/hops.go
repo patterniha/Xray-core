@@ -2,6 +2,8 @@ package decoy
 
 import (
 	"context"
+	"math/bits"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -44,11 +46,16 @@ func (e *ttlEntry) ttl() int {
 type ttlCache struct {
 	mu sync.Mutex
 	m  map[string]*ttlEntry
-	// the last hop measured, for each server IP and for each local address
-	hops  map[string]lastHop
+	// the last hop measured for each server IP
+	hops  map[hopKey]lastHop
 	now   func() time.Time
 	wait  time.Duration
 	slots chan struct{}
+}
+
+// hopKey is the IP of a server and the local address it is reached from.
+type hopKey struct {
+	local, server netip.Addr
 }
 
 type lastHop struct {
@@ -56,14 +63,15 @@ type lastHop struct {
 	at  time.Time
 }
 
-// hopKeys returns the keys for c.hops: the local address alone, and with the server's IP.
-func hopKeys(key string) (local, server string) {
-	local, _, _ = strings.Cut(key, ">")
-	return local, key[:max(strings.LastIndexByte(key, ':'), 0)]
+func hopKeyOf(key string) hopKey {
+	local, remote, _ := strings.Cut(key, ">")
+	from, _ := netip.ParseAddr(local)
+	to, _ := netip.ParseAddrPort(remote)
+	return hopKey{from, to.Addr()}
 }
 
 func newTTLCache() *ttlCache {
-	return &ttlCache{hops: map[string]lastHop{}, m: map[string]*ttlEntry{}, now: time.Now, wait: ttlWait, slots: make(chan struct{}, ttlSearches)}
+	return &ttlCache{hops: map[hopKey]lastHop{}, m: map[string]*ttlEntry{}, now: time.Now, wait: ttlWait, slots: make(chan struct{}, ttlSearches)}
 }
 
 func ttlKey(local, remote net.Addr) string {
@@ -129,8 +137,8 @@ func (c *ttlCache) decoyTTL(key string, measure func(near int) int) int {
 // search returns the hop of e's server, 0 when it is not found and -1 when the connection is
 // closed, and the hop expected before. e.at becomes the time of the measurement.
 func (c *ttlCache) search(key string, e *ttlEntry, measure func(near int) int) (hop, near int) {
-	local, server := hopKeys(key)
-	near, sure := c.expected(e, local, server)
+	server := hopKeyOf(key)
+	near, sure := c.expected(e, server)
 	if !sure {
 		c.mu.Unlock()
 		slot := false
@@ -141,16 +149,13 @@ func (c *ttlCache) search(key string, e *ttlEntry, measure func(near int) int) (
 		}
 		c.mu.Lock()
 		// the searches before this one may have told more
-		near, sure = c.expected(e, local, server)
+		near, sure = c.expected(e, server)
 		if slot && !sure {
 			c.mu.Unlock()
 			hop = measure(near)
 			c.mu.Lock()
 			if hop > 0 {
-				c.hops[local] = lastHop{hop: hop, at: c.now()}
-				if server != "" {
-					c.hops[server] = c.hops[local]
-				}
+				c.hops[server] = lastHop{hop: hop, at: c.now()}
 			}
 		}
 		if slot {
@@ -160,15 +165,16 @@ func (c *ttlCache) search(key string, e *ttlEntry, measure func(near int) int) (
 	e.at = c.now()
 	if sure {
 		hop, e.at = near, c.hops[server].at
-		errors.LogDebug(context.Background(), "Decoy222: hop ", hop, " for ", key[len(local)+1:], " taken from another port")
+		errors.LogDebug(context.Background(), "Decoy222: hop ", hop, " for ", key[strings.Index(key, ">")+1:], " taken from another port")
 	}
 	return hop, near
 }
 
 // expected returns how far the server should be, 0 when nothing tells, and whether that is
-// sure enough without a measurement. It is when the same IP was measured for another port, but not
-// for another IP of the same network: that one can have another route.
-func (c *ttlCache) expected(e *ttlEntry, local, server string) (hop int, sure bool) {
+// sure enough without a measurement. It is when the same IP was measured for another port. The
+// closest other IP only tells where a search starts: even two IPs of one network can have
+// different routes.
+func (c *ttlCache) expected(e *ttlEntry, server hopKey) (hop int, sure bool) {
 	switch {
 	case e.hop > 0 && e.until.IsZero():
 		return 0, false
@@ -177,7 +183,30 @@ func (c *ttlCache) expected(e *ttlEntry, local, server string) (hop int, sure bo
 	case c.hops[server].hop > 0:
 		return c.hops[server].hop, true
 	}
-	return c.hops[local].hop, false
+	return c.closest(server), false
+}
+
+// closest returns the hop of the known IP with the most leading bits in common, of several the one
+// measured last, and 0 when none is known.
+func (c *ttlCache) closest(server hopKey) int {
+	var near lastHop
+	most, ip := -1, server.server.As16()
+	for k, h := range c.hops {
+		if k.local != server.local {
+			continue
+		}
+		same, other := 0, k.server.As16()
+		for i := range ip {
+			n := bits.LeadingZeros8(ip[i] ^ other[i])
+			if same += n; n < 8 {
+				break
+			}
+		}
+		if same > most || same == most && h.at.After(near.at) {
+			most, near = same, h
+		}
+	}
+	return near.hop
 }
 
 func (c *ttlCache) prune(now time.Time) {
@@ -212,8 +241,7 @@ func (c *ttlCache) reached(key string, d decoyDrop) {
 	case d.ttl <= e.ttl():
 		e.margin = min(e.hop-d.ttl+1, ttlMaxMargin, e.hop-1)
 		e.until = time.Time{}
-		_, server := hopKeys(key)
-		delete(c.hops, server)
+		delete(c.hops, hopKeyOf(key))
 	}
 }
 

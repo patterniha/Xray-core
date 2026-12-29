@@ -181,23 +181,21 @@ func TestHopIsKnownPerIP(t *testing.T) {
 	if a, b := c.m[first].ttl(), c.m[second].ttl(); a != 17 || b != 16 {
 		t.Fatalf("after a reach on the guessed port: first %d, second %d", a, b)
 	}
-	if _, server := hopKeys(second); c.hops[server].hop != 0 {
+	if c.hops[hopKeyOf(second)].hop != 0 {
 		t.Fatal("a reach must take the hop of the IP away from the next port")
 	}
+	now = now.Add(time.Second)
 	if got := c.decoyTTL(second, fakeHop(12, &calls)); got != 10 || calls.Load() != n+1 || c.m[second].guessed {
 		t.Fatalf("a wrong guess must be measured on the next dial: TTL %d, measured %d more times", got, calls.Load()-n)
 	}
 	if got := c.m[first].ttl(); got != 17 {
 		t.Fatalf("the first port changed to %d", got)
 	}
-	var near int
-	c.decoyTTL("10.0.0.2>5.6.7.8:443", func(expected int) int { near = expected; return expected })
-	if near != 12 {
-		t.Fatalf("a server elsewhere starts from the last hop measured: got %d", near)
-	}
-	_, none := hopKeys("k")
-	if local, server := hopKeys("a>[2001:db8:1:2::3]:443"); none != "" || local != "a" || server != "a>[2001:db8:1:2::3]" {
-		t.Fatalf("hopKeys: %q, %q %q", none, local, server)
+	for key, want := range map[string]int{"10.0.0.2>[2001:db8::3]:443": 19, "10.0.0.2>5.6.7.8:443": 12, "10.0.0.3>5.6.7.8:443": 0} {
+		var near int
+		if c.decoyTTL(key, func(expected int) int { near = expected; return want }); near != want {
+			t.Fatalf("the search for %s must start at the closest IP known, of several at the last one measured: got %d, want %d", key, near, want)
+		}
 	}
 }
 

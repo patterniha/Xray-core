@@ -220,7 +220,7 @@ func measureHop(ctx context.Context, raw syscall.RawConn, local net.Addr, remote
 
 // searchHop finds the lowest TTL that completes: a coarse round, another one for a far server,
 // then the TTLs up to its answer. round gives the lowest TTL of its list that connected, 0 when
-// none did. Most servers are as far as the last one, near, and one round of three probes
+// none did. Most servers are as far as the closest IP known, near, and one round of three probes
 // confirms that. One probe lost never gives a decoy that reaches the server.
 func searchHop(near int, round func(ttls []int) int) int {
 	hop, low := 0, near-ttlMargin
