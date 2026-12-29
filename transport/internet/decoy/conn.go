@@ -105,12 +105,15 @@ func (c *decoyConn) unchanged(p []byte, why string) (int, error) {
 }
 
 // A TLS 1.3 ServerHello echoes the session ID of the ClientHello it answers. A TLS 1.2
-// server picks its own, so only the decoy's ID proves anything.
+// server picks its own, so only the decoy's ID proves anything. Nobody has the keys for that
+// answer: without it the caller can still dial again.
 func (c *decoyConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
 	if n > 0 {
 		if sid := c.sid.Swap(nil); sid != nil && bytes.Equal(helloSessionID(p[:n]), *sid) {
 			c.reportReached()
+			c.Close()
+			return 0, errors.New("Decoy222: the server answered the decoy")
 		}
 	}
 	return n, err
