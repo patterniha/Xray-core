@@ -20,6 +20,8 @@ import (
 
 const (
 	divertWait = time.Second
+	// between the decoy and its second copy: a firewall that saw none lets only some packets through
+	divertAgain = 15 * time.Millisecond
 	// between the decoy and the rest: a firewall that handles the rest first blocks the
 	// connection, up to 2% of them when it follows at once
 	divertPause = 30 * time.Millisecond
@@ -184,8 +186,8 @@ func (p *divertPacket) fake(payload []byte, shift uint32, drop decoyDrop) (*dive
 }
 
 // divertSend writes real, takes its packets off the wire, and sends a decoy packet with the
-// same headers in place of each one. The real packets go out once the server's SACK of the
-// bytes that follow shows them missing. queued false means nothing was sent.
+// same headers in place of each one, twice in case one gets lost. The real packets go out once
+// the server's SACK of the bytes that follow shows them missing. queued false means nothing was sent.
 func (c *decoyConn) divertSend(real, decoy []byte, drop decoyDrop) (queued bool, err error) {
 	local, ok := c.LocalAddr().(*net.TCPAddr)
 	if !ok {
@@ -266,6 +268,10 @@ func (c *decoyConn) divertSend(real, decoy []byte, drop decoyDrop) (queued bool,
 		return true, err
 	}
 	c.resendFirst(filter, uint16(local.Port), packets)
+	time.Sleep(divertAgain)
+	for _, p := range fakes {
+		_ = p.inject(h)
+	}
 	time.Sleep(divertPause)
 	return true, nil
 }
@@ -297,8 +303,8 @@ func (p *divertPacket) isSACK() bool {
 // the server's ACK stops there, those are missing too: Windows takes them for resent, so they
 // go out from here.
 //
-// The decoy goes out only once: with servers that never send that SACK, repeating a get or post
-// decoy often made a firewall drop the real first part.
+// No decoy goes out any more: with servers that never send that SACK, repeating a get or post
+// decoy after the rest often made a firewall drop the real first part.
 func (c *decoyConn) resendFirst(filter *windivert.Filter, port uint16, packets []*divertPacket) {
 	before := connInfo(c.raw)
 	last := packets[len(packets)-1]
