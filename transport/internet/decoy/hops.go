@@ -26,7 +26,7 @@ const (
 
 type ttlEntry struct {
 	hop, margin, fails, strikes int
-	// guessed: taken from another server or only checked, not searched for
+	// guessed: taken from another port or only checked, not searched for
 	guessed bool
 	// bad: the decoy reached the server. gone: given up after decoys that got no answer
 	bad, gone [dropKinds]bool
@@ -44,35 +44,26 @@ func (e *ttlEntry) ttl() int {
 type ttlCache struct {
 	mu sync.Mutex
 	m  map[string]*ttlEntry
-	// the last hop measured, for each network of servers and for each local address
-	nets  map[string]netHop
+	// the last hop measured, for each server IP and for each local address
+	hops  map[string]lastHop
 	now   func() time.Time
 	wait  time.Duration
 	slots chan struct{}
 }
 
-type netHop struct {
+type lastHop struct {
 	hop int
 	at  time.Time
 }
 
-// netOf returns the local address and the network of the server.
-func netOf(key string) (local, network string) {
-	local, remote, found := strings.Cut(key, ">")
-	host, _, err := net.SplitHostPort(remote)
-	ip := net.ParseIP(host)
-	if !found || err != nil || ip == nil {
-		return local, ""
-	}
-	bits, size := 24, 32
-	if ip.To4() == nil {
-		bits, size = 48, 128
-	}
-	return local, local + ">" + ip.Mask(net.CIDRMask(bits, size)).String()
+// hopKeys returns the keys for c.hops: the local address alone, and with the server's IP.
+func hopKeys(key string) (local, server string) {
+	local, _, _ = strings.Cut(key, ">")
+	return local, key[:max(strings.LastIndexByte(key, ':'), 0)]
 }
 
 func newTTLCache() *ttlCache {
-	return &ttlCache{nets: map[string]netHop{}, m: map[string]*ttlEntry{}, now: time.Now, wait: ttlWait, slots: make(chan struct{}, ttlSearches)}
+	return &ttlCache{hops: map[string]lastHop{}, m: map[string]*ttlEntry{}, now: time.Now, wait: ttlWait, slots: make(chan struct{}, ttlSearches)}
 }
 
 func ttlKey(local, remote net.Addr) string {
@@ -116,7 +107,6 @@ func (c *ttlCache) decoyTTL(key string, measure func(near int) int) int {
 	c.m[key] = e
 	e.busy = make(chan struct{})
 	hop, near := c.search(key, e, measure)
-	e.at = c.now()
 	e.until, e.guessed = e.at.Add(ttlLifetime), hop == near
 	if hop <= 0 {
 		// nothing learned, what was known stays
@@ -137,10 +127,10 @@ func (c *ttlCache) decoyTTL(key string, measure func(near int) int) int {
 }
 
 // search returns the hop of e's server, 0 when it is not found and -1 when the connection is
-// closed, and the hop expected before.
+// closed, and the hop expected before. e.at becomes the time of the measurement.
 func (c *ttlCache) search(key string, e *ttlEntry, measure func(near int) int) (hop, near int) {
-	local, network := netOf(key)
-	near, sure := c.expected(e, local, network)
+	local, server := hopKeys(key)
+	near, sure := c.expected(e, local, server)
 	if !sure {
 		c.mu.Unlock()
 		slot := false
@@ -151,15 +141,15 @@ func (c *ttlCache) search(key string, e *ttlEntry, measure func(near int) int) (
 		}
 		c.mu.Lock()
 		// the searches before this one may have told more
-		near, sure = c.expected(e, local, network)
+		near, sure = c.expected(e, local, server)
 		if slot && !sure {
 			c.mu.Unlock()
 			hop = measure(near)
 			c.mu.Lock()
 			if hop > 0 {
-				c.nets[local] = netHop{hop: hop, at: c.now()}
-				if network != "" {
-					c.nets[network] = c.nets[local]
+				c.hops[local] = lastHop{hop: hop, at: c.now()}
+				if server != "" {
+					c.hops[server] = c.hops[local]
 				}
 			}
 		}
@@ -167,25 +157,27 @@ func (c *ttlCache) search(key string, e *ttlEntry, measure func(near int) int) (
 			<-c.slots
 		}
 	}
+	e.at = c.now()
 	if sure {
-		hop = near
-		errors.LogDebug(context.Background(), "Decoy222: hop ", hop, " for ", key[len(local)+1:], " taken from a neighbour")
+		hop, e.at = near, c.hops[server].at
+		errors.LogDebug(context.Background(), "Decoy222: hop ", hop, " for ", key[len(local)+1:], " taken from another port")
 	}
 	return hop, near
 }
 
 // expected returns how far the server should be, 0 when nothing tells, and whether that is
-// sure enough without a measurement: the servers of one network are equally far.
-func (c *ttlCache) expected(e *ttlEntry, local, network string) (hop int, sure bool) {
+// sure enough without a measurement. It is when the same IP was measured for another port, but not
+// for another IP of the same network: that one can have another route.
+func (c *ttlCache) expected(e *ttlEntry, local, server string) (hop int, sure bool) {
 	switch {
 	case e.hop > 0 && e.until.IsZero():
 		return 0, false
 	case e.hop > 0:
 		return e.hop, false
-	case c.nets[network].hop > 0:
-		return c.nets[network].hop, true
+	case c.hops[server].hop > 0:
+		return c.hops[server].hop, true
 	}
-	return c.nets[local].hop, false
+	return c.hops[local].hop, false
 }
 
 func (c *ttlCache) prune(now time.Time) {
@@ -194,9 +186,9 @@ func (c *ttlCache) prune(now time.Time) {
 			delete(c.m, k)
 		}
 	}
-	for k, h := range c.nets {
+	for k, h := range c.hops {
 		if now.Sub(h.at) > ttlLifetime {
-			delete(c.nets, k)
+			delete(c.hops, k)
 		}
 	}
 }
@@ -220,6 +212,8 @@ func (c *ttlCache) reached(key string, d decoyDrop) {
 	case d.ttl <= e.ttl():
 		e.margin = min(e.hop-d.ttl+1, ttlMaxMargin, e.hop-1)
 		e.until = time.Time{}
+		_, server := hopKeys(key)
+		delete(c.hops, server)
 	}
 }
 

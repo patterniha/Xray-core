@@ -154,19 +154,23 @@ func TestTTLKeySeparatesNetworks(t *testing.T) {
 	}
 }
 
-func TestNeighbourGuess(t *testing.T) {
+func TestHopIsKnownPerIP(t *testing.T) {
 	c := newTTLCache()
 	now := time.Now()
 	c.now = func() time.Time { return now }
 	var calls atomic.Int32
-	first, second := "10.0.0.2>1.2.3.4:443", "10.0.0.2>1.2.3.9:8443"
+	first, second := "10.0.0.2>1.2.3.4:443", "10.0.0.2>1.2.3.4:8443"
 	if got := c.decoyTTL(first, fakeHop(19, &calls)); got != 17 || calls.Load() != 1 {
-		t.Fatalf("first server: TTL %d, measured %d times", got, calls.Load())
+		t.Fatalf("first port: TTL %d, measured %d times", got, calls.Load())
 	}
+	now = now.Add(time.Hour)
 	if got := c.decoyTTL(second, fakeHop(12, &calls)); got != 17 || calls.Load() != 1 {
-		t.Fatalf("a neighbour in the /24 starts from the measured hop without probing: TTL %d, measured %d times", got, calls.Load())
+		t.Fatalf("another port of the IP starts from the measured hop without probing: TTL %d, measured %d times", got, calls.Load())
 	}
-	for _, key := range []string{"10.0.0.2>1.2.4.9:443", "192.168.1.5>1.2.3.9:443"} {
+	if a, b := c.m[first].until, c.m[second].until; a != b {
+		t.Fatalf("the hop of one IP must be valid equally long for both ports: until %v and %v", a, b)
+	}
+	for _, key := range []string{"10.0.0.2>1.2.3.5:443", "192.168.1.5>1.2.3.4:443", "10.0.0.2>[2001:db8::1]:443", "10.0.0.2>[2001:db8::2]:443"} {
 		n := calls.Load()
 		if c.decoyTTL(key, fakeHop(19, &calls)); calls.Load() != n+1 {
 			t.Fatalf("%s must be measured", key)
@@ -175,22 +179,25 @@ func TestNeighbourGuess(t *testing.T) {
 	n := calls.Load()
 	c.reached(second, ttlDrop(17))
 	if a, b := c.m[first].ttl(), c.m[second].ttl(); a != 17 || b != 16 {
-		t.Fatalf("after a reach on the guessed server: first %d, second %d", a, b)
+		t.Fatalf("after a reach on the guessed port: first %d, second %d", a, b)
+	}
+	if _, server := hopKeys(second); c.hops[server].hop != 0 {
+		t.Fatal("a reach must take the hop of the IP away from the next port")
 	}
 	if got := c.decoyTTL(second, fakeHop(12, &calls)); got != 10 || calls.Load() != n+1 || c.m[second].guessed {
 		t.Fatalf("a wrong guess must be measured on the next dial: TTL %d, measured %d more times", got, calls.Load()-n)
 	}
 	if got := c.m[first].ttl(); got != 17 {
-		t.Fatalf("the first server changed to %d", got)
+		t.Fatalf("the first port changed to %d", got)
 	}
 	var near int
 	c.decoyTTL("10.0.0.2>5.6.7.8:443", func(expected int) int { near = expected; return expected })
 	if near != 12 {
 		t.Fatalf("a server elsewhere starts from the last hop measured: got %d", near)
 	}
-	_, none := netOf("k")
-	if local, network := netOf("a>[2001:db8:1:2::3]:443"); none != "" || local != "a" || network != "a>2001:db8:1::" {
-		t.Fatalf("netOf: %q, %q %q", none, local, network)
+	_, none := hopKeys("k")
+	if local, server := hopKeys("a>[2001:db8:1:2::3]:443"); none != "" || local != "a" || server != "a>[2001:db8:1:2::3]" {
+		t.Fatalf("hopKeys: %q, %q %q", none, local, server)
 	}
 }
 
