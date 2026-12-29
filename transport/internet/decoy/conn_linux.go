@@ -317,7 +317,7 @@ func (c *decoyConn) traffic() traffic {
 		received:  info.Bytes_received,
 		arrived:   uint64(info.Data_segs_in),
 		answers:   uint64(info.Segs_in - info.Data_segs_in),
-		resent:    uint64(info.Total_retrans),
+		resent:    uint64(info.Total_retrans) * uint64(info.Snd_mss),
 		waiting:   info.Retransmits > 0, // not while the server has no room
 		open:      !gone && info.State == unix.BPF_TCP_ESTABLISHED,
 		ended:     info.State == unix.BPF_TCP_CLOSE,

@@ -10,8 +10,9 @@ import (
 )
 
 const (
-	// a firewall that limits a connection stops it within its first 50 packets, so nobody has to
-	// watch it after this many bytes. One packet confirms up to 64 KB
+	// a firewall that limits a connection stops it within its first 50 packets, or it drops every
+	// second one for a while and stops it later. So nobody has to watch it after this many bytes,
+	// unless more than a third of the packets get lost. One packet confirms up to 64 KB
 	limitSent, limitReceived = 128 << 10, 8 << 20
 	// the seconds that the server gives no answer, times those of them with a resend. These come
 	// after about 0.3, 1, 2.2 and 4.6 s, on a slow line later: it takes 6 to 10 s
@@ -24,7 +25,7 @@ type traffic struct {
 	received  uint64 // the bytes from the server
 	arrived   uint64 // grows with all data of the server, also with what it sends again
 	answers   uint64 // grows when it answers but confirms nothing new, as while it has no room
-	resent    uint64 // grows with what this side sends again
+	resent    uint64 // the bytes that this side sent again
 	waiting   bool   // the server has room, but does not confirm what was sent
 	open      bool
 	ended     bool // closed, but not by this side
@@ -39,7 +40,7 @@ func (c *decoyConn) watchLimit(who string) {
 		return
 	}
 	waited, resent, repeats := 0, 0, 0
-	for last := c.traffic(); last.open && last.confirmed < limitSent && last.received < limitReceived; {
+	for last := c.traffic(); last.open && last.received < limitReceived && (last.confirmed < limitSent || 2*last.resent > last.confirmed); {
 		// all connections at the same time: the computer wakes up only once
 		part := time.Duration(time.Now().Nanosecond())
 		time.Sleep(3*time.Second/2 - (part+time.Second/2)%time.Second)
