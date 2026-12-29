@@ -98,7 +98,6 @@ type decoyConn struct {
 	drop        decoyDrop
 	end         int
 	before      *tcpInfo
-	divert      bool
 	resent      atomic.Bool
 	sid         atomic.Pointer[[]byte]
 	reported    atomic.Bool
@@ -181,7 +180,7 @@ func (c *decoyConn) spoof(p []byte, skip int, first bool) (int, error) {
 	}
 	if first {
 		// set before the send: the answer can arrive before it returns
-		c.drop, c.end, c.before, c.divert = drop, len(pre)+len(plan.real), before, divert
+		c.drop, c.end, c.before = drop, len(pre)+len(plan.real), before
 		if sid := helloSessionID(plan.decoy); sid != nil && !bytes.Equal(sid, helloSessionID(p)) {
 			c.sid.Store(&sid)
 		}
@@ -279,21 +278,10 @@ func (c *decoyConn) shortResend(n int, acked <-chan struct{}) {
 	}()
 }
 
-func (c *decoyConn) reportReached() {
-	if !c.reported.CompareAndSwap(false, true) {
-		return
-	}
-	// answered after a retransmit: most likely the resend still carried the decoy
-	if info := connInfo(c.raw); !c.divert && info != nil && c.before != nil && info.BytesRetrans > c.before.BytesRetrans {
-		Count("noswap")
-		errors.LogWarning(c.ctx, "Decoy222: the decoy reached ", c.addr, " in a retransmit, this Windows may copy what xray sends")
-	} else {
-		errors.LogWarning(c.ctx, "Decoy222: the decoy sent with ", c.drop, " reached ", c.addr)
-	}
-	if c.key != "" {
-		Count("reached")
-		ttls.reached(c.key, c.drop)
-	}
+// sentAgain: the first part went out a second time.
+func (c *decoyConn) sentAgain() bool {
+	info, _ := c.info()
+	return c.resent.Load() || info != nil && c.before != nil && info.BytesRetrans > c.before.BytesRetrans
 }
 
 // noDecoy: the real bytes went out intact, only the decoy did not.

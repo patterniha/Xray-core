@@ -116,6 +116,23 @@ func (c *decoyConn) Read(p []byte) (int, error) {
 	return n, err
 }
 
+func (c *decoyConn) reportReached() {
+	if !c.reported.CompareAndSwap(false, true) {
+		return
+	}
+	if c.sentAgain() {
+		// a lower TTL would not change that
+		Count("noswap")
+		errors.LogWarning(c.ctx, "Decoy222: ", c.addr, " got the decoy with the resend: packets were lost and a firewall put its copy in, or this system copies what xray sends")
+		return
+	}
+	errors.LogWarning(c.ctx, "Decoy222: the decoy sent with ", c.drop, " reached ", c.addr)
+	if c.key != "" {
+		Count("reached")
+		ttls.reached(c.key, c.drop)
+	}
+}
+
 func (c *decoyConn) pickDrop() (decoyDrop, bool) {
 	if c.opt.drop.kind != dropAuto {
 		return c.opt.drop, c.usable(c.opt.drop)

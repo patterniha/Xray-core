@@ -66,6 +66,7 @@ type decoyConn struct {
 	drop        decoyDrop
 	end         int
 	sent        time.Time
+	before      *unix.TCPInfo
 	// atomic: a proxy may Read on another goroutine than it Writes
 	sid      atomic.Pointer[[]byte]
 	reported atomic.Bool
@@ -142,7 +143,7 @@ func (c *decoyConn) spoof(p []byte, skip int, first bool) (int, error) {
 	}
 	if first {
 		// set before the send: the answer can arrive before decoySend returns
-		c.drop, c.end, c.sent = drop, len(pre)+len(plan.real), time.Now()
+		c.drop, c.end, c.sent, c.before = drop, len(pre)+len(plan.real), time.Now(), before
 		if drop.kind == dropTTL {
 			if sid := helloSessionID(plan.decoy); sid != nil && !bytes.Equal(sid, helloSessionID(p)) {
 				c.sid.Store(&sid)
@@ -180,15 +181,10 @@ func (c *decoyConn) spoof(p []byte, skip int, first bool) (int, error) {
 	return len(p), nil
 }
 
-func (c *decoyConn) reportReached() {
-	if !c.reported.CompareAndSwap(false, true) {
-		return
-	}
-	errors.LogWarning(c.ctx, "Decoy222: the decoy sent with ", c.drop, " reached ", c.addr)
-	if c.key != "" {
-		Count("reached")
-		ttls.reached(c.key, c.drop)
-	}
+// sentAgain: the first part went out a second time.
+func (c *decoyConn) sentAgain() bool {
+	info, _ := c.info()
+	return info != nil && c.before != nil && info.Total_retrans > c.before.Total_retrans
 }
 
 var md5Supported = sync.OnceValue(func() bool {
