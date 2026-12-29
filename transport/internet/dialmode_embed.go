@@ -5,10 +5,8 @@ package internet
 import (
 	"bytes"
 	"context"
-	goerrors "errors"
 	gonet "net"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -28,13 +26,13 @@ const (
 // embedTTL is the TTL that embed uses for one server from one local IP. The part in front of the
 // decoy has to die before the firewall, but some lines let nothing through after bytes that they
 // did not see. It is 1, or what the last search found from there, until a connection gets no
-// answer: then the next one searches.
+// answer: then that one searches.
 type embedTTL struct {
-	key       [2]string // the local and the server IP
-	ttl       atomic.Int32
-	silent    atomic.Bool
-	searching sync.Mutex
-	next      time.Time // no search before
+	key    [2]string  // the local and the server IP
+	access sync.Mutex // held during a search
+	ttl    int32
+	found  time.Time // when the last search found ttl
+	next   time.Time // no search before
 }
 
 var (
@@ -45,42 +43,44 @@ var (
 func embedTTLFor(conn net.Conn) *embedTTL {
 	from, _, _ := gonet.SplitHostPort(conn.LocalAddr().String())
 	server, _, _ := gonet.SplitHostPort(conn.RemoteAddr().String())
-	e := &embedTTL{key: [2]string{from, server}}
+	e := &embedTTL{key: [2]string{from, server}, ttl: 1}
 	if known, ok := embedTTLs.Load(e.key); ok {
 		return known.(*embedTTL)
 	}
-	e.ttl.Store(1)
 	if found, ok := embedFound.Load(from); ok {
-		e.ttl.Store(found.(int32))
+		e.ttl = found.(int32)
 	}
 	return e
 }
 
-func (e *embedTTL) get(search func(inUse int32) int32) int {
-	if e.silent.Load() {
-		e.searching.Lock()
-		defer e.searching.Unlock()
-		if e.silent.Load() && time.Now().After(e.next) {
-			if ttl := search(e.ttl.Load()); ttl > 0 {
-				e.ttl.Store(ttl)
-				embedFound.Store(e.key[0], ttl)
-			} else {
-				e.next = time.Now().Add(embedPause)
-			}
-			e.silent.Store(false)
-		}
-	}
-	return int(e.ttl.Load())
+// inUse waits for a search that is running.
+func (e *embedTTL) inUse() int32 {
+	e.access.Lock()
+	defer e.access.Unlock()
+	return e.ttl
 }
 
-func (e *embedTTL) told(ttl int, answered bool) {
-	if !answered {
-		known, _ := embedTTLs.LoadOrStore(e.key, e)
-		e = known.(*embedTTL)
+// after returns the TTL for a new try when the ClientHello sent at that time got no answer: what
+// another connection found since then, or what search finds now, or 0.
+func (e *embedTTL) after(sent time.Time, search func(inUse int32) int32) int32 {
+	known, _ := embedTTLs.LoadOrStore(e.key, e)
+	e = known.(*embedTTL)
+	e.access.Lock()
+	defer e.access.Unlock()
+	if e.found.After(sent) {
+		return e.ttl
 	}
-	if ttl == int(e.ttl.Load()) {
-		e.silent.Store(!answered)
+	if time.Now().Before(e.next) {
+		return 0
 	}
+	ttl := search(e.ttl)
+	if ttl > 0 {
+		e.ttl, e.found = ttl, time.Now()
+		embedFound.Store(e.key[0], ttl)
+	} else {
+		e.next = time.Now().Add(embedPause)
+	}
+	return ttl
 }
 
 // embedConn sends the first ClientHello in two parts: up to the decoy that tls.EmbedDecoy
@@ -94,7 +94,11 @@ type embedConn struct {
 	ttl           int
 	auto          *embedTTL // nil when the dialMode has a TTL
 	redial        func(ctx context.Context) (net.Conn, error)
-	waiting       time.Time // since when the server has to answer
+	hello         []byte          // the ClientHello while the server has not answered, only with auto
+	sent          time.Time       // when it was sent
+	open          context.Context // until Close
+	stop          context.CancelFunc
+	access        sync.Mutex // Conn is replaced only under it
 	ipv6          bool
 	strict        bool
 	helloSent     bool
@@ -104,10 +108,18 @@ type embedConn struct {
 // redial makes another connection to the same server.
 func newEmbedConn(ctx context.Context, conn net.Conn, opt *decoy.Option, redial func(ctx context.Context) (net.Conn, error)) (net.Conn, error) {
 	c := &embedConn{Conn: conn, ctx: ctx, name: opt.EmbedName(), ttl: opt.EmbedTTL(), redial: redial, ipv6: addrIsIPv6(conn.RemoteAddr()), strict: opt.Strict()}
+	c.open, c.stop = context.WithCancel(context.WithoutCancel(ctx))
 	if opt.Drop() == "auto" {
 		c.auto = embedTTLFor(conn)
 	}
 	return c, nil
+}
+
+func (c *embedConn) Close() error {
+	c.stop()
+	c.access.Lock()
+	defer c.access.Unlock()
+	return c.Conn.Close()
 }
 
 func (c *embedConn) DecoyName() string { return c.name }
@@ -129,14 +141,52 @@ func (c *embedConn) SyscallConn() (syscall.RawConn, error) {
 
 func (c *embedConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
-	if !c.waiting.IsZero() && (n > 0 || err != nil) {
-		// a connection that this side closed at once tells nothing
-		if time.Since(c.waiting) >= time.Second || !goerrors.Is(err, gonet.ErrClosed) {
-			c.auto.told(c.ttl, fromServer(p[:n]))
-		}
-		c.waiting = time.Time{}
+	if c.hello == nil || n == 0 && err == nil {
+		return n, err
 	}
-	return n, err
+	hello := c.hello
+	c.hello = nil
+	if fromServer(p[:n]) || !c.again(hello) {
+		return n, err
+	}
+	return c.Conn.Read(p)
+}
+
+// again sends the ClientHello on a new connection, which takes the place of the one that got no
+// answer.
+func (c *embedConn) again(hello []byte) bool {
+	if c.open.Err() != nil && time.Since(c.sent) < time.Second {
+		return false // this side closed it at once, that tells nothing
+	}
+	found := make(chan int32, 1)
+	auto, sent := c.auto, c.sent
+	go func() {
+		found <- auto.after(sent, func(inUse int32) int32 { return c.search(hello, inUse) })
+	}()
+	var ttl int32
+	select {
+	case ttl = <-found:
+	case <-c.open.Done(): // the search goes on for the next connections
+	}
+	if ttl == 0 {
+		return false
+	}
+	conn, err := c.redial(c.open)
+	if err != nil {
+		return false
+	}
+	c.access.Lock()
+	if c.open.Err() != nil {
+		c.access.Unlock()
+		conn.Close()
+		return false
+	}
+	c.Conn.Close()
+	c.Conn = conn
+	c.access.Unlock()
+	c.auto, c.ttl, c.helloSent = nil, int(ttl), false
+	_, err = c.Write(hello)
+	return err == nil
 }
 
 // fromServer tells whether b starts with a TLS handshake or alert record, a block page does not.
@@ -213,7 +263,7 @@ func (c *embedConn) Write(p []byte) (int, error) {
 		return c.withoutDecoy(p, n, err.Error())
 	}
 	if c.auto != nil {
-		c.ttl = c.auto.get(func(inUse int32) int32 { return c.search(p, inUse) })
+		c.ttl = int(c.auto.inUse())
 	}
 	defaultTTL, err := getSocketTTL(raw, c.ipv6)
 	if err == nil {
@@ -223,7 +273,7 @@ func (c *embedConn) Write(p []byte) (int, error) {
 		return c.withoutDecoy(p, n, "can't set the TTL: "+err.Error())
 	}
 	if c.auto != nil {
-		c.waiting = time.Now()
+		c.hello, c.sent = bytes.Clone(p), time.Now()
 	}
 	if c.redial != nil { // else this is a try
 		decoy.CloseSilent(c.ctx, c.Conn, raw)
