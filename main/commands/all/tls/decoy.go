@@ -66,7 +66,8 @@ func executeDecoy(cmd *base.Command, args []string) {
 	if cmdDecoy.Flag.NArg() < 1 {
 		base.Fatalf("dialMode not specified")
 	}
-	if err := describeDecoy(os.Stdout, cmdDecoy.Flag.Arg(0)); err != nil {
+	o, err := describeDecoy(os.Stdout, cmdDecoy.Flag.Arg(0))
+	if err != nil {
 		base.Fatalf("%s", err)
 	}
 	if *decoyAddr == "" {
@@ -80,7 +81,7 @@ func executeDecoy(cmd *base.Command, args []string) {
 		base.Fatalf("%s", err)
 	}
 	defer conn.Close()
-	hop := decoy.MeasureHop(context.Background(), conn)
+	hop := decoy.MeasureHop(context.Background(), conn, o)
 	if hop < 1 {
 		fmt.Println("hop: not measured (Linux, Android and Windows only, and the server must answer)")
 		return
@@ -93,16 +94,16 @@ func executeDecoy(cmd *base.Command, args []string) {
 	}
 }
 
-func describeDecoy(w io.Writer, dialMode string) error {
+func describeDecoy(w io.Writer, dialMode string) (*decoy.Option, error) {
 	if low := strings.ToLower(dialMode); !strings.HasPrefix(low, "decoy222.") && !otherDialMode.MatchString(low) {
 		dialMode = "Decoy222." + dialMode
 	}
 	o, err := internet.CheckDialMode(dialMode)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if o == nil {
-		return errors.New("no Decoy222 in this dialMode")
+		return nil, errors.New("no Decoy222 in this dialMode")
 	}
 	fmt.Fprintln(w, "dialMode: valid")
 	fmt.Fprintln(w, "strict:", o.Strict())
@@ -117,5 +118,5 @@ func describeDecoy(w io.Writer, dialMode string) error {
 	if warning := o.Warning(); warning != "" {
 		fmt.Fprintln(w, "warning:", warning)
 	}
-	return nil
+	return o, nil
 }

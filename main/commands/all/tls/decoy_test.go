@@ -17,7 +17,7 @@ func TestDescribeDecoy(t *testing.T) {
 		{"oob.0", ""},
 	} {
 		var b strings.Builder
-		err := describeDecoy(&b, tc.in)
+		_, err := describeDecoy(&b, tc.in)
 		if b.String() != tc.want || (err != nil) != (tc.want == "") {
 			t.Errorf("%s: got %q, %v", tc.in, b.String(), err)
 		}

@@ -197,7 +197,7 @@ func (o *Option) EmbedTTL() int {
 
 func (o *Option) EmbedName() string { return o.decoy }
 
-func AutoTTL(hop int) int { return (&ttlEntry{hop: hop, margin: ttlMargin}).ttl() }
+func AutoTTL(hop int) int { return (&ttlEntry{hop: hop, margin: marginFor(hop, false)}).ttl() }
 
 func SplitName(hello []byte) []byte {
 	start, end, ok := sniSpan(hello)
@@ -502,6 +502,25 @@ func ClientHello(name string, id utls.ClientHelloID, least int) (hello []byte) {
 		id.Seed = nil // a new shape for the randomized fingerprints
 	}
 	return hello
+}
+
+// probeBytes is how many bytes of its ClientHello a probe keeps back: nine for its first TTLs, one
+// that surely arrives, up to fourteen for the TTLs below and one that never goes out.
+const probeBytes = 25
+
+// probeHello is a ClientHello like the decoy's, nil when the decoy is none. Its first packet has
+// to hold the whole name: some firewalls want an allowed one there.
+func (o *decoyOption) probeHello() []byte {
+	for range 24 {
+		hello := refreshed(o.raw, o.fresh)
+		if o.method != decoyHex {
+			hello = ClientHello(o.decoy, utls.HelloChrome_120, 0)
+		}
+		if _, end, ok := sniSpan(hello); ok && end <= len(hello)-probeBytes {
+			return hello
+		}
+	}
+	return nil
 }
 
 func freshSpans(h []byte) (spans [][2]int) {

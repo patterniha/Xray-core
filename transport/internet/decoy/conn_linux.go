@@ -333,6 +333,25 @@ func hopRoute(ctx context.Context, raw syscall.RawConn, ipv6 bool) (rttUs uint32
 	}, err
 }
 
+func setTTL(raw syscall.RawConn, ttl int, ipv6 bool) (err error) {
+	level, opt := ttlSockopt(ipv6)
+	if cerr := raw.Control(func(fd uintptr) { err = unix.SetsockoptInt(int(fd), level, opt, ttl) }); cerr != nil {
+		return cerr
+	}
+	return err
+}
+
+// probeState reads the state of a probe that wrote n bytes, ok is false once it is closed. It
+// uses only TCP_INFO, Android refuses the SIOCOUTQNSD ioctl to apps.
+func probeState(raw syscall.RawConn, n int) (s sentState, ok bool) {
+	info := tcpInfo(raw)
+	if info == nil || info.State != unix.BPF_TCP_ESTABLISHED {
+		return s, false
+	}
+	// the SYN counts as one byte acked
+	return sentState{n - int(info.Notsent_bytes), int(info.Bytes_acked) - 1, int(info.Sacked), int(info.Total_retrans)}, true
+}
+
 func setMD5(fd int, ip net.IP, key []byte) error {
 	s := &unix.TCPMD5Sig{Keylen: uint16(len(key))}
 	copy(s.Key[:], key)

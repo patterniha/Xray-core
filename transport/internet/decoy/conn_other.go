@@ -16,4 +16,4 @@ func newDecoyConn(context.Context, net.Conn, *decoyOption, []Controller) (net.Co
 
 func CloseSilent(context.Context, net.Conn, syscall.RawConn) {}
 
-func MeasureHop(context.Context, net.Conn) int { return -1 }
+func MeasureHop(context.Context, net.Conn, *Option) int { return -1 }

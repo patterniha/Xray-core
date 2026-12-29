@@ -67,6 +67,8 @@ func openFDs(t *testing.T) int {
 	return len(fds)
 }
 
+var probeOption = &decoyOption{decoy: "example.com"}
+
 func TestMeasureHopClosesEverySocket(t *testing.T) {
 	ln, conn, raw := loopbackConn(t, &net.Dialer{})
 	closed, err := net.Listen("tcp", "127.0.0.1:0")
@@ -76,10 +78,10 @@ func TestMeasureHopClosesEverySocket(t *testing.T) {
 	refused := closed.Addr().(*net.TCPAddr)
 	closed.Close()
 	before := openFDs(t)
-	if hop := measureHop(context.Background(), raw, conn.LocalAddr(), refused, nil, 0); hop != 0 {
+	if hop := measureHop(context.Background(), raw, conn.LocalAddr(), refused, nil, probeOption); hop != 0 {
 		t.Fatalf("a closed port: got hop %d, want 0", hop)
 	}
-	if hop := measureHop(context.Background(), raw, conn.LocalAddr(), ln.Addr().(*net.TCPAddr), nil, 0); hop != ttlNearest-1 {
+	if hop := measureHop(context.Background(), raw, conn.LocalAddr(), ln.Addr().(*net.TCPAddr), nil, probeOption); hop != ttlNearest-1 {
 		t.Fatalf("loopback: got hop %d, want %d (nearer than ttlNearest)", hop, ttlNearest-1)
 	}
 	if after := openFDs(t); after != before {
@@ -97,12 +99,11 @@ func TestMeasureHopRunsTheDialerControllers(t *testing.T) {
 		})
 	}}
 	ln, conn, raw := loopbackConn(t, &net.Dialer{})
-	if hop := measureHop(context.Background(), raw, conn.LocalAddr(), ln.Addr().(*net.TCPAddr), controllers, 0); hop != ttlNearest-1 {
+	if hop := measureHop(context.Background(), raw, conn.LocalAddr(), ln.Addr().(*net.TCPAddr), controllers, probeOption); hop != ttlNearest-1 {
 		t.Fatalf("got hop %d, want %d", hop, ttlNearest-1)
 	}
-	// the coarse TTLs, then 3 and 4
-	if want := int32(len(hopCoarse) + 2); probes.Load() != want {
-		t.Fatalf("the controllers saw %d probes, want %d", probes.Load(), want)
+	if probes.Load() != hopPaths {
+		t.Fatalf("the controllers saw %d probes, want %d", probes.Load(), hopPaths)
 	}
 }
 
@@ -133,11 +134,11 @@ func TestMeasureHopCopiesSocketRoute(t *testing.T) {
 	if err != nil || mark != 0x2a || dev != "lo" || ttl != 9 {
 		t.Fatalf("a probe socket has mark %#x, device %q, TTL %d, %v", mark, dev, ttl, err)
 	}
-	if hop := measureHop(context.Background(), raw, conn.LocalAddr(), ln.Addr().(*net.TCPAddr), nil, 0); hop != ttlNearest-1 {
+	if hop := measureHop(context.Background(), raw, conn.LocalAddr(), ln.Addr().(*net.TCPAddr), nil, probeOption); hop != ttlNearest-1 {
 		t.Fatalf("got hop %d, want %d", hop, ttlNearest-1)
 	}
 	_ = ln.(*net.TCPListener).SetDeadline(time.Now().Add(3 * time.Second))
-	for range 1 + len(hopCoarse) + 2 {
+	for range 1 + hopPaths {
 		if from := accept(t, ln).RemoteAddr().(*net.TCPAddr).IP; !from.Equal(net.IP{127, 0, 0, 5}) {
 			t.Fatalf("a probe left from %v", from)
 		}
@@ -206,7 +207,7 @@ func TestWatchSeesAReachAfterClose(t *testing.T) {
 	c.Close()
 	c.Close()
 	c.watchDecoy(before)
-	if e := ttls.m["k"]; e.ttl() != 16 || e.fails != 0 {
+	if e := ttls.m["k"]; e.ttl() != 10 || e.fails != 0 {
 		t.Fatalf("a reach seen after Close must lower the TTL and not count as a failure: TTL %d, fails %d", e.ttl(), e.fails)
 	}
 }
@@ -218,8 +219,8 @@ func TestWatchJudgesByTheDecoyBytes(t *testing.T) {
 		closing unix.TCPInfo
 		want    int
 	}{
-		{"decoy acked, an alert still unacked", unix.TCPInfo{Bytes_acked: 1581, Unacked: 1, Bytes_received: 2800, State: unix.BPF_TCP_ESTABLISHED}, 16},
-		{"decoy acked, then reset by the peer", unix.TCPInfo{Bytes_acked: 1581, Bytes_received: 2800, State: unix.BPF_TCP_CLOSE}, 16},
+		{"decoy acked, an alert still unacked", unix.TCPInfo{Bytes_acked: 1581, Unacked: 1, Bytes_received: 2800, State: unix.BPF_TCP_ESTABLISHED}, 10},
+		{"decoy acked, then reset by the peer", unix.TCPInfo{Bytes_acked: 1581, Bytes_received: 2800, State: unix.BPF_TCP_CLOSE}, 10},
 		{"decoy resent, then acked", unix.TCPInfo{Bytes_acked: 1581, Total_retrans: 1, Bytes_retrans: 292, Bytes_received: 2800, State: unix.BPF_TCP_ESTABLISHED}, 17},
 		{"only a part of the decoy acked", unix.TCPInfo{Bytes_acked: 101, Unacked: 1, State: unix.BPF_TCP_ESTABLISHED}, 17},
 	} {
@@ -245,7 +246,7 @@ func TestReadSpotsAnAnsweredDecoy(t *testing.T) {
 	for _, c := range []struct {
 		answer byte
 		want   int
-	}{{1, 17}, {2, 16}, {3, 17}} {
+	}{{1, 17}, {2, 10}, {3, 17}} {
 		ln, conn, _ := loopbackConn(t, &net.Dialer{})
 		d := testConn(t, conn, &decoyOption{})
 		sid := helloSessionID(serverHello(2))

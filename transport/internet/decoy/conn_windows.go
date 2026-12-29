@@ -510,3 +510,20 @@ func hopRoute(_ context.Context, raw syscall.RawConn, ipv6 bool) (rttUs uint32, 
 		return windows.SetsockoptInt(windows.Handle(fd), level, opt, ttl)
 	}, err
 }
+
+func setTTL(raw syscall.RawConn, ttl int, ipv6 bool) (err error) {
+	level, opt := ttlSockopt(ipv6)
+	if cerr := raw.Control(func(fd uintptr) { err = windows.SetsockoptInt(windows.Handle(fd), level, opt, ttl) }); cerr != nil {
+		return cerr
+	}
+	return err
+}
+
+// probeState reads the state of a probe, ok is false once it is closed.
+func probeState(raw syscall.RawConn, _ int) (s sentState, ok bool) {
+	info := connInfo(raw)
+	if info == nil || info.State != tcpEstablished {
+		return s, false
+	}
+	return sentState{int(info.BytesOut - uint64(info.BytesRetrans)), int(info.acked()), int(info.DupAcks), int(info.BytesRetrans)}, true
+}
