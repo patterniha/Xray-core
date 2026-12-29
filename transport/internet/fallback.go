@@ -258,6 +258,9 @@ func (c *fallbackConn) current() net.Conn {
 	return c.inner
 }
 
+// RawConn is for tls.EmbedDecoy, which looks for the embed conn below.
+func (c *fallbackConn) RawConn() net.Conn { return c.current() }
+
 func (c *fallbackConn) LocalAddr() net.Addr  { return c.current().LocalAddr() }
 func (c *fallbackConn) RemoteAddr() net.Addr { return c.current().RemoteAddr() }
 
