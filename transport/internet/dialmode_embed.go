@@ -158,16 +158,10 @@ func (c *embedConn) again(hello []byte) bool {
 	if c.open.Err() != nil && time.Since(c.sent) < time.Second {
 		return false // this side closed it at once, that tells nothing
 	}
-	found := make(chan int32, 1)
 	auto, sent := c.auto, c.sent
-	go func() {
-		found <- auto.after(sent, func(inUse int32) int32 { return c.search(hello, inUse) })
-	}()
-	var ttl int32
-	select {
-	case ttl = <-found:
-	case <-c.open.Done(): // the search goes on for the next connections
-	}
+	ttl := c.wait(func() int32 {
+		return auto.after(sent, func(inUse int32) int32 { return c.search(hello, inUse) })
+	})
 	if ttl == 0 {
 		return false
 	}
@@ -187,6 +181,19 @@ func (c *embedConn) again(hello []byte) bool {
 	c.auto, c.ttl, c.helloSent = nil, int(ttl), false
 	_, err = c.Write(hello)
 	return err == nil
+}
+
+// wait returns what f returns, or 0 when this side closes c before. Then f goes on for the next
+// connections.
+func (c *embedConn) wait(f func() int32) int32 {
+	result := make(chan int32, 1)
+	go func() { result <- f() }()
+	select {
+	case ttl := <-result:
+		return ttl
+	case <-c.open.Done():
+		return 0
+	}
 }
 
 // fromServer tells whether b starts with a TLS handshake or alert record, a block page does not.
@@ -263,7 +270,9 @@ func (c *embedConn) Write(p []byte) (int, error) {
 		return c.withoutDecoy(p, n, err.Error())
 	}
 	if c.auto != nil {
-		c.ttl = int(c.auto.inUse())
+		if c.ttl = int(c.wait(c.auto.inUse)); c.ttl == 0 {
+			return 0, gonet.ErrClosed
+		}
 	}
 	defaultTTL, err := getSocketTTL(raw, c.ipv6)
 	if err == nil {
