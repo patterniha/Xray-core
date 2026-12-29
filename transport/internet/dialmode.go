@@ -49,8 +49,8 @@ const dialModeSeparator = ";"
 // before the server, then the rest; the first bytes, now the real ones, go out once the
 // server reports them missing. Linux, Android and Windows, no root (embed: any OS):
 // "Decoy222.chatgpt.com", "Decoy222.swap.17.chatgpt.com". On Windows as administrator the
-// decoy goes by the WinDivert driver xray carries (x86 only), which md5 needs; transmitfile
-// keeps it on the TransmitFile method used without administrator rights.
+// decoy goes by the WinDivert driver xray carries (x86 only), which md5 needs; transmitfile,
+// named after the function used before, turns the driver off.
 // hello, swap and hex cut the real ClientHello into TLS records: where the decoy ends, because
 // some firewalls want another TLS record after it, and in the middle of the real server name,
 // because others read the later packets too. A ClientHello that is not longer than the decoy

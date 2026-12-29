@@ -94,7 +94,7 @@ type decoyOption struct {
 	decoy  string
 	raw    []byte
 	fresh  [][2]int
-	// Windows: TransmitFile even as administrator, no WinDivert
+	// Windows: no WinDivert, even as administrator. Named after the function that sent the decoy before
 	transmitFile bool
 	// the shortest decoy wanted, 0 for any
 	least int

@@ -43,17 +43,17 @@ var divertReady = sync.OnceValue(func() bool {
 	ctx := context.Background()
 	// the embedded drivers: no arm64 one
 	if runtime.GOARCH != "amd64" && runtime.GOARCH != "386" {
-		errors.LogDebug(ctx, "Decoy222: no WinDivert driver for ", runtime.GOARCH, ", using the TransmitFile method instead")
+		errors.LogDebug(ctx, "Decoy222: no WinDivert driver for ", runtime.GOARCH, ", working without it")
 		return false
 	}
 	if !windows.GetCurrentProcessToken().IsElevated() {
-		errors.LogDebug(ctx, "Decoy222: WinDivert needs xray to run as administrator, using the TransmitFile method instead")
+		errors.LogDebug(ctx, "Decoy222: WinDivert needs xray to run as administrator, working without it")
 		return false
 	}
 	// matches nothing: only loads the driver
 	h, err := openDivert(windivert.RejectAll())
 	if err != nil {
-		errors.LogWarning(ctx, "Decoy222: WinDivert did not start (", err, "), using the TransmitFile method instead")
+		errors.LogWarning(ctx, "Decoy222: WinDivert did not start (", err, "), working without it")
 		return false
 	}
 	h.Close()
