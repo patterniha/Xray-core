@@ -63,6 +63,7 @@ type decoyConn struct {
 	key         string
 	phase       atomic.Int32
 	held        []byte
+	late        *time.Timer
 	drop        decoyDrop
 	end         int
 	sent        time.Time

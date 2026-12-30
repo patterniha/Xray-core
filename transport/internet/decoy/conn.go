@@ -43,6 +43,8 @@ const (
 	hopSettle = 50 * time.Millisecond
 	// the TTL of what has to arrive. Linux and Android send their packets with it
 	fullTTL = 64
+	// how long the rest of a ClientHello may take. The idle limit is a day where freedom splices
+	helloWait = time.Minute
 )
 
 var (
@@ -71,7 +73,17 @@ func (c *decoyConn) Write(p []byte) (int, error) {
 	}
 	// freedom writes what it reads from the app's connection, often one packet of a ClientHello at a time
 	if partialHello(b[at:]) {
+		if before == 0 {
+			c.late = time.AfterFunc(helloWait, func() {
+				if c.Close() == nil {
+					errors.LogWarning(c.ctx, "Decoy222: closed the connection to ", c.addr, ", the rest of the ClientHello did not come")
+				}
+			})
+		}
 		return len(p), nil
+	}
+	if before > 0 {
+		c.late.Stop()
 	}
 	c.held = nil
 	c.phase.Store(phase + 1)
