@@ -80,13 +80,11 @@ func NewClient(ctx context.Context, config *ClientConfig) (*Client, error) {
 
 // Process implements proxy.Outbound.Process. We first create a socket tunnel via HTTP CONNECT method, then redirect all inbound traffic to that tunnel.
 func (c *Client) Process(ctx context.Context, link *buf.Link) error {
-	outbounds := session.OutboundsFromContext(ctx)
-	ob := outbounds[len(outbounds)-1]
+	ob := session.OutboundFromContext(ctx)
 	if !ob.Target.IsValid() {
 		return errors.New("target not specified.")
 	}
-	ob.Name = "http"
-	ob.CanSpliceCopy = 2
+
 	target := ob.Target
 	targetAddr := target.NetAddr()
 
@@ -154,7 +152,6 @@ func (c *Client) Process(ctx context.Context, link *buf.Link) error {
 		return buf.Copy(link.Reader, buf.NewWriter(conn), buf.UpdateActivity(timer))
 	}
 	responseFunc := func() error {
-		ob.CanSpliceCopy = 1
 		defer timer.SetTimeout(p.Timeouts.UplinkOnly)
 		return buf.Copy(buf.NewReader(conn), link.Writer, buf.UpdateActivity(timer))
 	}
@@ -167,6 +164,10 @@ func (c *Client) Process(ctx context.Context, link *buf.Link) error {
 	return nil
 }
 
+func (c *Client) Name() string {
+	return "http"
+}
+
 // fillRequestHeader will fill out the template of the headers
 func fillRequestHeader(ctx context.Context, header []*Header) ([]*Header, error) {
 	if len(header) == 0 {
@@ -174,8 +175,7 @@ func fillRequestHeader(ctx context.Context, header []*Header) ([]*Header, error)
 	}
 
 	inbound := session.InboundFromContext(ctx)
-	outbounds := session.OutboundsFromContext(ctx)
-	ob := outbounds[len(outbounds)-1]
+	ob := session.OutboundFromContext(ctx)
 
 	var src net.Destination
 	if inbound != nil {
@@ -226,6 +226,14 @@ func (c *Client) setUpHTTPTunnel(ctx context.Context, dest net.Destination, targ
 
 	for _, h := range header {
 		req.Header.Set(h.Key, h.Value)
+	}
+	browser := http2.Chromium
+	if config := tls.ConfigFromStreamSettings(c.parent.StreamSettings); config != nil {
+		var userAgent string
+		browser, userAgent = tls.GetBrowser(config.Fingerprint)
+		if len(req.Header.Values("User-Agent")) == 0 {
+			req.Header.Set("User-Agent", userAgent)
+		}
 	}
 	utils.TryDefaultHeadersWith(req.Header, "nav")
 
@@ -335,7 +343,7 @@ func (c *Client) setUpHTTPTunnel(ctx context.Context, dest net.Destination, targ
 	case "", "http/1.1":
 		return connectHTTP1(rawConn)
 	case "h2":
-		t := http2.Transport{Browser: http2.Chromium, DisableCompression: true, IdleConnTimeout: net.ConnIdleTimeout}
+		t := http2.Transport{Browser: browser, DisableCompression: true, IdleConnTimeout: net.ConnIdleTimeout}
 		h2clientConn, err := t.NewClientConn(rawConn)
 		if err != nil {
 			rawConn.Close()

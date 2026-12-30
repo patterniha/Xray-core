@@ -16,7 +16,6 @@ import (
 	"github.com/xtls/xray-core/app/dns/types"
 	"github.com/xtls/xray-core/app/proxyman"
 	. "github.com/xtls/xray-core/app/router"
-	routing_session "github.com/xtls/xray-core/app/router/session"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
@@ -48,12 +47,12 @@ func TestSimpleRouter(t *testing.T) {
 	r := new(Router)
 	common.Must(r.Init(context.TODO(), config, mockDNS, mockHs, nil))
 
-	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
+	ctx := session.ContextWithOutbound(context.Background(), &session.Outbound{
 		Target: net.TCPDestination(net.DomainAddress("example.com"), 80),
-	}})
-	route, err := r.PickRoute(routing_session.AsRoutingContext(ctx))
+	})
+	route, err := r.PickRoute(ContextFromSession(ctx))
 	common.Must(err)
-	if tag := route.GetOutboundTag(); tag != "test" {
+	if tag := route.OutboundTag; tag != "test" {
 		t.Error("expect tag 'test', bug actually ", tag)
 	}
 }
@@ -87,12 +86,12 @@ func TestSimpleBalancer(t *testing.T) {
 	r := new(Router)
 	common.Must(r.Init(context.TODO(), config, mockDNS, mockHs, nil))
 
-	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
+	ctx := session.ContextWithOutbound(context.Background(), &session.Outbound{
 		Target: net.TCPDestination(net.DomainAddress("example.com"), 80),
-	}})
-	route, err := r.PickRoute(routing_session.AsRoutingContext(ctx))
+	})
+	route, err := r.PickRoute(ContextFromSession(ctx))
 	common.Must(err)
-	if tag := route.GetOutboundTag(); tag != "test" {
+	if tag := route.OutboundTag; tag != "test" {
 		t.Error("expect tag 'test', bug actually ", tag)
 	}
 }
@@ -135,9 +134,9 @@ func TestLeastLoadBalancer(t *testing.T) {
 	r := new(Router)
 	common.Must(r.Init(context.TODO(), config, mockDNS, mockHs, nil))
 	ctx := session.ContextWithOutbound(context.Background(), &session.Outbound{Target: net.TCPDestination(net.DomainAddress("v2ray.com"), 80)})
-	route, err := r.PickRoute(routing_session.AsRoutingContext(ctx))
+	route, err := r.PickRoute(ContextFromSession(ctx))
 	common.Must(err)
-	if tag := route.GetOutboundTag(); tag != "test1" {
+	if tag := route.OutboundTag; tag != "test1" {
 		t.Error("expect tag 'test1', bug actually ", tag)
 	}
 }*/
@@ -171,17 +170,24 @@ func TestIPOnDemand(t *testing.T) {
 		IPv4Enable: true,
 		IPv6Enable: true,
 		FakeEnable: false,
-	}).Return([]net.IP{{192, 168, 0, 1}}, uint32(600), nil).AnyTimes()
+	}).Return([]net.IP{{192, 168, 0, 1}}, uint32(600), nil).Times(1)
 
 	r := new(Router)
 	common.Must(r.Init(context.TODO(), config, mockDNS, nil, nil))
 
-	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
+	ctx := session.ContextWithOutbound(context.Background(), &session.Outbound{
 		Target: net.TCPDestination(net.DomainAddress("example.com"), 80),
-	}})
-	route, err := r.PickRoute(routing_session.AsRoutingContext(ctx))
+	})
+	input := ContextFromSession(ctx)
+	route, err := r.PickRoute(input)
 	common.Must(err)
-	if tag := route.GetOutboundTag(); tag != "test" {
+	if got := route.GetTargetIPs(); len(got) != 1 || !got[0].Equal(net.IP{192, 168, 0, 1}) {
+		t.Fatalf("unexpected resolved target: %v", got)
+	}
+	if got := input.GetTargetIPs(); len(got) != 0 {
+		t.Fatalf("lookup changed original target: %v", got)
+	}
+	if tag := route.OutboundTag; tag != "test" {
 		t.Error("expect tag 'test', bug actually ", tag)
 	}
 }
@@ -220,12 +226,12 @@ func TestIPIfNonMatchDomain(t *testing.T) {
 	r := new(Router)
 	common.Must(r.Init(context.TODO(), config, mockDNS, nil, nil))
 
-	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
+	ctx := session.ContextWithOutbound(context.Background(), &session.Outbound{
 		Target: net.TCPDestination(net.DomainAddress("example.com"), 80),
-	}})
-	route, err := r.PickRoute(routing_session.AsRoutingContext(ctx))
+	})
+	route, err := r.PickRoute(ContextFromSession(ctx))
 	common.Must(err)
-	if tag := route.GetOutboundTag(); tag != "test" {
+	if tag := route.OutboundTag; tag != "test" {
 		t.Error("expect tag 'test', bug actually ", tag)
 	}
 }
@@ -259,12 +265,12 @@ func TestIPIfNonMatchIP(t *testing.T) {
 	r := new(Router)
 	common.Must(r.Init(context.TODO(), config, mockDNS, nil, nil))
 
-	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
+	ctx := session.ContextWithOutbound(context.Background(), &session.Outbound{
 		Target: net.TCPDestination(net.LocalHostIP, 80),
-	}})
-	route, err := r.PickRoute(routing_session.AsRoutingContext(ctx))
+	})
+	route, err := r.PickRoute(ContextFromSession(ctx))
 	common.Must(err)
-	if tag := route.GetOutboundTag(); tag != "test" {
+	if tag := route.OutboundTag; tag != "test" {
 		t.Error("expect tag 'test', bug actually ", tag)
 	}
 }
@@ -382,8 +388,8 @@ end`)
 	}
 	defer instance.Close()
 	r := instance.Router
-	route, err := r.PickRoute(routing_session.AsRoutingContext(session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: net.TCPDestination(net.DomainAddress("example.com"), 80)}})))
-	if err != nil || route.GetOutboundTag() != "direct" || route.GetRuleTag() != "outer-route" {
+	route, err := r.PickRoute(ContextFromSession(session.ContextWithOutbound(context.Background(), &session.Outbound{Target: net.TCPDestination(net.DomainAddress("example.com"), 80)})))
+	if err != nil || route.OutboundTag != "direct" || route.RuleTag != "outer-route" {
 		t.Fatalf("nested DNS routing = %v, %v", route, err)
 	}
 	if queries.Load() == 0 {
