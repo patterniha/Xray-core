@@ -368,6 +368,16 @@ func (r *RandCarrier) Read(p []byte) (n int, err error) {
 
 // GetTLSConfig converts this Config into tls.Config.
 func (c *Config) GetTLSConfig(opts ...Option) *tls.Config {
+	config, err := c.GetTLSConfigContext(context.Background(), opts...)
+	if err != nil {
+		errors.LogError(context.Background(), err)
+	}
+	return config
+}
+
+// GetTLSConfigContext reports ECH configuration errors to the caller.
+// Canceling ctx stops this caller from waiting for a shared ECH lookup.
+func (c *Config) GetTLSConfigContext(ctx context.Context, opts ...Option) (*tls.Config, error) {
 	root, err := c.getCertPool()
 	if err != nil {
 		errors.LogErrorInner(context.Background(), err, "failed to load system root certificate")
@@ -378,7 +388,7 @@ func (c *Config) GetTLSConfig(opts ...Option) *tls.Config {
 			ClientSessionCache:     globalSessionCache,
 			RootCAs:                root,
 			SessionTicketsDisabled: true,
-		}
+		}, nil
 	}
 
 	randCarrier := &RandCarrier{
@@ -476,13 +486,10 @@ func (c *Config) GetTLSConfig(opts ...Option) *tls.Config {
 		}
 	}
 	if len(c.EchConfigList) > 0 || len(c.EchServerKeys) > 0 {
-		err := ApplyECH(c, config)
-		if err != nil {
-			errors.LogError(context.Background(), err)
-		}
+		return config, applyECHContext(ctx, c, config)
 	}
 
-	return config
+	return config, nil
 }
 
 // Option for building TLS config.

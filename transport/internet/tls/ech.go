@@ -25,9 +25,14 @@ import (
 	"github.com/xtls/xray-core/common/utils"
 	"github.com/xtls/xray-core/transport/internet"
 	"golang.org/x/crypto/cryptobyte"
+	"golang.org/x/sync/singleflight"
 )
 
 func ApplyECH(c *Config, config *tls.Config) error {
+	return applyECHContext(context.Background(), c, config)
+}
+
+func applyECHContext(ctx context.Context, c *Config, config *tls.Config) error {
 	var ECHConfig []byte
 	var err error
 
@@ -69,7 +74,7 @@ func ApplyECH(c *Config, config *tls.Config) error {
 			if nameToQuery == "" {
 				return errors.New("Using DNS for ECH Config needs serverName or use Server format example.com+https://1.1.1.1/dns-query")
 			}
-			ECHConfig, err = QueryRecord(nameToQuery, DNSServer, c.EchSocketSettings)
+			ECHConfig, err = queryRecordContext(ctx, nameToQuery, DNSServer, c.EchSocketSettings)
 			if err != nil {
 				return errors.New("Failed to query ECH DNS record for domain: ", nameToQuery, " at server: ", DNSServer).Base(err)
 			}
@@ -87,6 +92,7 @@ func ApplyECH(c *Config, config *tls.Config) error {
 
 type ECHConfigCache struct {
 	configRecord atomic.Pointer[echConfigRecord]
+	lookup       singleflight.Group
 	// updateLock is not for preventing concurrent read/write, but for preventing concurrent update
 	UpdateLock sync.Mutex
 }
@@ -139,6 +145,13 @@ func (c *ECHConfigCache) Update(domain string, server string, isLockedUpdate boo
 // QueryRecord returns the ECH config for given domain.
 // If the record is not in cache or expired, it will query the DNS server and update the cache.
 func QueryRecord(domain string, server string, sockopt *internet.SocketConfig) ([]byte, error) {
+	return queryRecordContext(context.Background(), domain, server, sockopt)
+}
+
+func queryRecordContext(ctx context.Context, domain string, server string, sockopt *internet.SocketConfig) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	GlobalECHConfigCacheKey := ECHCacheKey(server, domain, sockopt)
 	echConfigCache, ok := GlobalECHConfigCache.Load(GlobalECHConfigCacheKey)
 	if !ok {
@@ -156,7 +169,21 @@ func QueryRecord(domain string, server string, sockopt *internet.SocketConfig) (
 	// otherwise return old value immediately and update in a goroutine
 	// but if the cache is too old, wait for update
 	if configRecord.expire.IsZero() || configRecord.expire.Add(time.Hour*4).Before(time.Now()) {
-		return echConfigCache.Update(domain, server, false, sockopt)
+		// The lock alone makes each waiter retry a failed lookup. Share the
+		// result only while the query is in flight. Each cache entry already
+		// identifies a single resolver, domain and set of socket options.
+		result := echConfigCache.lookup.DoChan("", func() (any, error) {
+			return echConfigCache.Update(domain, server, false, sockopt)
+		})
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case r := <-result:
+			if r.Err != nil {
+				return nil, r.Err
+			}
+			return r.Val.([]byte), nil
+		}
 	} else {
 		// If someone already acquired the lock, it means it is updating, do not start another update goroutine
 		if echConfigCache.UpdateLock.TryLock() {
