@@ -57,7 +57,10 @@ func dialWebSocket(ctx context.Context, dest net.Destination, streamSettings *in
 	tConfig := tls.ConfigFromStreamSettings(streamSettings)
 	if tConfig != nil {
 		protocol = "wss"
-		tlsConfig := tConfig.GetTLSConfig(tls.WithDestination(dest), tls.WithNextProto("http/1.1"))
+		tlsConfig, err := tConfig.GetTLSConfigContext(ctx, tls.WithDestination(dest), tls.WithNextProto("http/1.1"))
+		if err != nil {
+			return nil, errors.New("failed to prepare TLS for WebSocket").Base(err)
+		}
 		dialer.TLSClientConfig = tlsConfig
 		fingerprint := tls.GetFingerprint(tConfig.Fingerprint)
 		sockopt := streamSettings.SocketSettings

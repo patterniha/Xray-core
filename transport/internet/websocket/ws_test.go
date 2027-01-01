@@ -16,6 +16,38 @@ import (
 	. "github.com/xtls/xray-core/transport/internet/websocket"
 )
 
+func TestDialStopsOnECHConfigError(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	dest := net.TCPDestination(net.LocalHostIP, net.Port(ln.Addr().(*net.TCPAddr).Port))
+	settings := &internet.MemoryStreamConfig{
+		ProtocolName:     "websocket",
+		ProtocolSettings: &Config{Path: "/ws"},
+		SecurityType:     "tls",
+		SecuritySettings: &tls.Config{ServerName: "missing.example", EchConfigList: "udp://127.0.0.1:invalid"},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if conn, err := Dial(ctx, dest, settings); err == nil {
+		conn.Close()
+		t.Fatal("dial succeeded with an invalid ECH resolver")
+	}
+	if err := ln.(*net.TCPListener).SetDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := ln.Accept()
+	if err == nil {
+		conn.Close()
+		t.Fatal("opened TCP after ECH configuration failed")
+	}
+	if e, ok := err.(net.Error); !ok || !e.Timeout() {
+		t.Fatal(err)
+	}
+}
+
 func Test_listenWSAndDial(t *testing.T) {
 	listenPort := tcp.PickPort()
 	listen, err := ListenWS(context.Background(), net.LocalHostIP, listenPort, &internet.MemoryStreamConfig{
